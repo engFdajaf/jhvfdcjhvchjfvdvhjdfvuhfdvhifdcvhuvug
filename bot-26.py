@@ -159,6 +159,7 @@ from replies_system import (
     add_entry, clear_kind, delete_entry, extended_help_text, format_entries,
     list_kind, match_reply, set_enabled, split_keywords,
 )
+import advanced_systems as advanced
 
 _original_callback_edit_message_text = CallbackQuery.edit_message_text
 
@@ -192,8 +193,9 @@ try:
     import re
     import asyncio
     import time
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     from zoneinfo import ZoneInfo
+
 
     # ── توافق: تليجرام الرسمي مايدعمش تلوين الأزرار ولا أيقونة
     class InlineKeyboardButton(_BaseInlineKeyboardButton):
@@ -354,6 +356,147 @@ try:
     WHISPER_TRIGGER_WORDS = {"اهمس", "همس", "همسة", "همسه", "اهمسة"}
     quick_replies = {}
     extended_replies = {}  # chat_id -> الردود الموسعة (عامه/اعضاء/مطور + متعددة)
+    custom_ranks = {}       # chat_id -> {user_id: rank} — رتب بوت مخصصة، ليست صلاحيات تيليجرام
+    saved_tags = {}         # chat_id -> saved tag records
+    trend_stats = {}        # chat_id -> daily message leaderboard
+    advanced_settings = {}  # chat_id -> super/trend/mention/profile settings
+    user_inviters = {}      # user_id -> inviter record for «منو ضافني»
+    DEFAULT_ADVANCED_SETTINGS = {
+        "super_enabled": False,
+        "trend_enabled": True,
+        "mass_mentions_enabled": True,
+        "auto_vip": False,
+        "id_enabled": True,
+        "id_photo": False,
+    }
+
+    def _advanced_chat_settings(chat_id):
+        key = str(int(chat_id))
+        settings = advanced_settings.setdefault(key, {})
+        for name, default in DEFAULT_ADVANCED_SETTINGS.items():
+            settings.setdefault(name, default)
+        return settings
+
+    def _load_advanced_state(data):
+        def as_int(value):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+
+        def positive_int(value):
+            number = as_int(value)
+            return number if number is not None and number > 0 else None
+
+        custom_ranks.clear()
+        raw_ranks = data.get("custom_ranks", {})
+        if isinstance(raw_ranks, dict):
+            for raw_chat, raw_bucket in raw_ranks.items():
+                chat_id = as_int(raw_chat)
+                if chat_id is None or not isinstance(raw_bucket, dict):
+                    continue
+                clean_bucket = {}
+                for raw_user, raw_rank in raw_bucket.items():
+                    user_id = positive_int(raw_user)
+                    rank = advanced.normalize_rank(raw_rank)
+                    if user_id is None or not rank or rank == "عضو":
+                        continue
+                    clean_bucket[str(user_id)] = rank
+                if clean_bucket:
+                    custom_ranks[str(chat_id)] = clean_bucket
+
+        saved_tags.clear()
+        raw_tags = data.get("saved_tags", {})
+        if isinstance(raw_tags, dict):
+            for raw_chat, raw_bucket in raw_tags.items():
+                chat_id = as_int(raw_chat)
+                if chat_id is None or not isinstance(raw_bucket, list):
+                    continue
+                clean_bucket = []
+                for raw_tag in raw_bucket:
+                    if not isinstance(raw_tag, dict):
+                        continue
+                    tag_text = " ".join(str(raw_tag.get("text", "")).split())
+                    if not tag_text or len(tag_text) > 500:
+                        continue
+                    by = positive_int(raw_tag.get("by")) or 0
+                    created = raw_tag.get("created")
+                    clean_bucket.append({
+                        "text": tag_text,
+                        "by": by,
+                        "created": created if isinstance(created, str) and len(created) <= 80 else "",
+                    })
+                if clean_bucket:
+                    saved_tags[str(chat_id)] = clean_bucket
+
+        trend_stats.clear()
+        raw_trends = data.get("trend_stats", {})
+        if isinstance(raw_trends, dict):
+            for raw_chat, raw_chat_trend in raw_trends.items():
+                chat_id = as_int(raw_chat)
+                if chat_id is None or not isinstance(raw_chat_trend, dict):
+                    continue
+                day = raw_chat_trend.get("day")
+                raw_users = raw_chat_trend.get("users")
+                if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                    continue
+                if not isinstance(raw_users, dict):
+                    continue
+                clean_users = {}
+                for raw_user, raw_record in raw_users.items():
+                    user_id = positive_int(raw_user)
+                    if user_id is None or not isinstance(raw_record, dict):
+                        continue
+                    count = raw_record.get("count", 0)
+                    if isinstance(count, bool) or not isinstance(count, (int, float)) or count < 0:
+                        continue
+                    name = raw_record.get("name")
+                    last = raw_record.get("last", 0)
+                    try:
+                        last = max(0.0, float(last or 0))
+                    except (TypeError, ValueError):
+                        last = 0.0
+                    clean_users[str(user_id)] = {
+                        "count": int(count),
+                        "name": name if isinstance(name, str) and len(name) <= 100 else "مستخدم",
+                        "last": last,
+                    }
+                if clean_users:
+                    trend_stats[str(chat_id)] = {"day": day, "users": clean_users}
+
+        advanced_settings.clear()
+        raw_settings = data.get("advanced_settings", {})
+        if isinstance(raw_settings, dict):
+            for raw_chat, raw_chat_settings in raw_settings.items():
+                chat_id = as_int(raw_chat)
+                if chat_id is None or not isinstance(raw_chat_settings, dict):
+                    continue
+                clean_settings = {}
+                for key in DEFAULT_ADVANCED_SETTINGS:
+                    value = raw_chat_settings.get(key)
+                    if isinstance(value, bool):
+                        clean_settings[key] = value
+                if clean_settings:
+                    advanced_settings[str(chat_id)] = clean_settings
+
+        user_inviters.clear()
+        raw_inviters = data.get("user_inviters", {})
+        if isinstance(raw_inviters, dict):
+            for raw_user, raw_record in raw_inviters.items():
+                user_id = positive_int(raw_user)
+                if user_id is None or not isinstance(raw_record, dict):
+                    continue
+                by = positive_int(raw_record.get("by"))
+                if by is None:
+                    continue
+                chat_id = as_int(raw_record.get("chat_id")) or 0
+                name = raw_record.get("name")
+                user_inviters[str(user_id)] = {
+                    "by": by,
+                    "name": name if isinstance(name, str) and len(name) <= 100 else "مستخدم",
+                    "chat_id": chat_id,
+                }
+
     custom_commands = {}  # user_id -> {command: {action, value, enabled}} للجروب المحدد
     admins_list = []
     users_list = []
@@ -4461,6 +4604,11 @@ try:
                 "muted_users": {str(k): v for k, v in muted_users.items()},
                 "quick_replies": quick_replies,
                 "extended_replies": extended_replies,
+                "custom_ranks": custom_ranks,
+                "saved_tags": saved_tags,
+                "trend_stats": trend_stats,
+                "advanced_settings": advanced_settings,
+                "user_inviters": user_inviters,
                 "custom_commands": custom_commands,
                 "welcome_data": welcome_data,
                 "protection_settings": protection_settings,
@@ -4555,6 +4703,7 @@ try:
             muted_users.update({int(k): v for k, v in data.get("muted_users", {}).items()})
             quick_replies.update(data.get("quick_replies", {}))
             extended_replies.update(data.get("extended_replies", {}))
+            _load_advanced_state(data)
             welcome_data.update(data.get("welcome_data", {}))
             protection_settings.update(data.get("protection_settings", {}))
             protection_settings["owner_exempt"] = True
@@ -7176,6 +7325,511 @@ try:
             if deleted >= amount:
                 break
         return deleted
+
+    async def _send_advanced_mentions(chat_id, records, header, context, actor_id):
+        if not _advanced_chat_settings(chat_id).get("mass_mentions_enabled", True):
+            await context.bot.send_message(chat_id, "أمر التاك معطل في هذه المجموعة؛ فعّله مشرف أولًا.")
+            return
+        now = time.monotonic()
+        last_use = float(mass_mention_cooldowns.get(chat_id, 0.0))
+        if now - last_use < MASS_MENTION_COOLDOWN:
+            remaining = int(MASS_MENTION_COOLDOWN - (now - last_use) + 1)
+            await context.bot.send_message(
+                chat_id,
+                f"أمر التاك متاح مرة كل دقيقة؛ انتظر {remaining} ثانية.",
+            )
+            return
+        records = [
+            (int(user_id), str(name))
+            for user_id, name in records
+            if int(user_id) not in (int(actor_id), int(context.bot.id))
+        ][:100]
+        if not records:
+            await context.bot.send_message(chat_id, "لا يوجد أعضاء معروفون للمنشن حاليًا.")
+            return
+        mass_mention_cooldowns[chat_id] = now
+        batches = [records[index:index + MASS_MENTION_BATCH_SIZE] for index in range(0, len(records), MASS_MENTION_BATCH_SIZE)]
+        mass_mention_active_chats.add(chat_id)
+        mass_mention_stop_requests.discard(chat_id)
+
+        async def _send():
+            sent = 0
+            from telegram.error import RetryAfter
+
+            try:
+                for index, batch in enumerate(batches):
+                    if chat_id in mass_mention_stop_requests:
+                        break
+                    mentions = " - ".join(
+                        f'<a href="tg://user?id={user_id}">{html.escape(name)}</a>'
+                        for user_id, name in batch
+                    )
+                    body = f"{html.escape(header)}\n{mentions}" if header else mentions
+                    try:
+                        await context.bot.send_message(chat_id, body, parse_mode="HTML")
+                        sent += 1
+                    except RetryAfter as exc:
+                        await asyncio.sleep(float(getattr(exc, "retry_after", 5)) + 1)
+                        try:
+                            await context.bot.send_message(chat_id, body, parse_mode="HTML")
+                            sent += 1
+                        except Exception as retry_exc:
+                            print(f"[ADVANCED_MENTION] retry failed: {retry_exc!r}", flush=True)
+                    except Exception as exc:
+                        print(f"[ADVANCED_MENTION] send failed: {exc!r}", flush=True)
+                    if index < len(batches) - 1:
+                        await asyncio.sleep(MASS_MENTION_DELAY)
+            finally:
+                mass_mention_active_chats.discard(chat_id)
+                mass_mention_stop_requests.discard(chat_id)
+                print(f"[ADVANCED_MENTION] chat={chat_id} messages={sent}/{len(batches)}", flush=True)
+
+        context.application.create_task(_send())
+
+    def _advanced_target_name(target):
+        return (
+            getattr(target, "full_name", None)
+            or getattr(target, "first_name", None)
+            or str(target.id)
+        )
+
+    async def _resolve_advanced_target(msg, context, target_ref):
+        if not target_ref and msg.reply_to_message and msg.reply_to_message.from_user:
+            return msg.reply_to_message.from_user
+        if not target_ref:
+            return None
+        ref = str(target_ref).strip()
+        try:
+            if ref.isdigit():
+                member = await context.bot.get_chat_member(msg.chat.id, int(ref))
+                if getattr(member, "status", None) in ("left", "kicked"):
+                    return None
+                return getattr(member, "user", None)
+            if ref.startswith("@"):
+                info = await context.bot.get_chat(ref)
+                if getattr(info, "type", None) not in (None, "private"):
+                    return None
+                member = await context.bot.get_chat_member(msg.chat.id, info.id)
+                if getattr(member, "status", None) in ("left", "kicked"):
+                    return None
+                return getattr(member, "user", None) or info
+        except Exception:
+            return None
+        return None
+
+    async def handle_advanced_suite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+        msg = update.message
+        chat = update.effective_chat
+        user = update.effective_user
+        if not msg or not chat or not user or user.is_bot:
+            return False
+        raw = (msg.text or "").strip()
+        if not raw:
+            return False
+        is_group = chat.type in ("group", "supergroup")
+        is_private = chat.type == "private"
+        if not (is_group or is_private):
+            return False
+        uid = user.id
+        if is_group and active_settings_chat != chat.id:
+            activate_chat_settings(chat.id)
+        command = advanced.normalize_text(raw).lstrip("/")
+        is_owner = uid == OWNER_ID
+        _admin_state = {"value": None}
+
+        async def _is_admin():
+            if _admin_state["value"] is None:
+                _admin_state["value"] = (
+                    is_owner
+                    or uid in admins_list
+                    or (is_group and await _is_protection_admin(chat.id, uid, context))
+                )
+            return _admin_state["value"]
+
+        async def _require_admin():
+            if await _is_admin():
+                return True
+            await msg.reply_text("هذا الأمر متاح للمشرفين والمالك فقط.")
+            return False
+
+        profile_action = advanced.parse_profile_command(raw)
+        id_setting_commands = {
+            "تفعيل الايدي": ("id_enabled", True),
+            "تعطيل الايدي": ("id_enabled", False),
+            "تفعيل الايدي بالصوره": ("id_photo", True),
+            "تعطيل الايدي بالصوره": ("id_photo", False),
+        }
+        immutable_id_commands = {"تغيير الايدي", "تعين الايدي", "مسح الايدي"}
+        if is_private:
+            if not profile_action and command not in id_setting_commands and command not in immutable_id_commands and command != "اطردني":
+                return False
+            if uid != OWNER_ID and uid not in admins_list and not await is_user_subscribed(context, uid):
+                return False
+
+        async def _handle_profile(action):
+            settings = _advanced_chat_settings(chat.id)
+            rank = advanced.get_rank(custom_ranks, chat.id, uid) if is_group else "عضو"
+            if action == "id":
+                if not settings.get("id_enabled", True):
+                    await msg.reply_text("أمر الايدي معطل في هذه المحادثة.")
+                    return
+                if settings.get("id_photo"):
+                    try:
+                        photos = await context.bot.get_user_profile_photos(uid, limit=1)
+                        if photos.photos:
+                            await msg.reply_photo(
+                                photos.photos[0][-1].file_id,
+                                caption=f"✦ اييدي ✦\nID: {uid}" + (f"\n@{user.username}" if user.username else ""),
+                            )
+                            return
+                    except Exception:
+                        pass
+                await msg.reply_text(
+                    f"✦ اييدي ✦\nID: {uid}" + (f"\nاليوزر: @{user.username}" if user.username else "\nاليوزر: غير مضاف")
+                )
+                return
+            if action == "name":
+                await msg.reply_text(f"اسمك: {user.full_name or user.first_name or 'مستخدم'}")
+                return
+            if action == "register":
+                if uid not in users_list:
+                    users_list.append(uid)
+                user_join_dates.setdefault(str(uid), datetime.now().strftime("%Y-%m-%d"))
+                save_data()
+                await msg.reply_text("تم تسجيل حسابك في البوت ✅")
+                return
+            if action == "demote":
+                if not is_group:
+                    await msg.reply_text("أمر نزلني متاح داخل الجروبات فقط.")
+                    return
+                if await _is_admin():
+                    await msg.reply_text("أنت مشرف تيليجرام؛ لا يمكن تنزيل صلاحياتك عبر هذا الأمر.")
+                    return
+                if advanced.clear_rank(custom_ranks, chat.id, uid):
+                    save_data()
+                    await msg.reply_text("تم مسح رتبك المخصصة؛ صلاحيات تيليجرام لم تتغير.")
+                else:
+                    await msg.reply_text("لا توجد رتبة مخصصة لك لمسحها.")
+                return
+            if action == "inviter":
+                record = user_inviters.get(str(uid))
+                if not record:
+                    await msg.reply_text("لا نعرف من قام بإضافتك حتى الآن.")
+                    return
+                await msg.reply_text(
+                    f"ضافك: {record.get('name', 'مستخدم')} (ID: {record.get('by')})\nالجروب: {record.get('chat_id')}"
+                )
+                return
+            stats = advanced.user_message_count(
+                trend_stats,
+                uid,
+                chat.id if is_group else None,
+            )
+            if action == "rank":
+                await msg.reply_text(f"رتبتي في هذه المحادثة: {rank}")
+                return
+            if action == "stats":
+                await msg.reply_text(f"✦ احصائياتي ✦\nرسائلي المسجلة: {stats}\nرتبتي: {rank}")
+                return
+            joined = user_join_dates.get(str(uid))
+            await msg.reply_text(advanced.build_profile_text(user, rank, stats=stats, joined=joined))
+
+        if is_group and command in {"اوامر متقدمة", "القائمة المتقدمة", "اوامر الرتب", "الرتب"}:
+            await msg.reply_text(advanced.advanced_help_text())
+            return True
+
+        if is_group and command in {"تفعيل السوبر", "تعطيل السوبر", "تفعيل وضع السوبر", "تعطيل وضع السوبر"}:
+            if not is_owner:
+                await msg.reply_text("تفعيل أو تعطيل وضع السوبر للمالك فقط.")
+                return True
+            enable = command.startswith("تفعيل")
+            _advanced_chat_settings(chat.id)["super_enabled"] = enable
+            save_data()
+            await msg.reply_text(f"وضع السوبر {'مفعّل' if enable else 'معطّل'} في هذه المجموعة ✅")
+            return True
+        if is_group and command == "اعدادات السوبر":
+            if not await _require_admin():
+                return True
+            settings = _advanced_chat_settings(chat.id)
+            await msg.reply_text(
+                f"✦ اعدادات السوبر ✦\nوضع السوبر: {'مفعّل' if settings.get('super_enabled') else 'معطّل'}\n"
+                f"رفع مميز تلقائي: {'مفعّل' if settings.get('auto_vip') else 'معطّل'}\n"
+                "فحص @username متاح للمالك والمشرفين، وللرتب العالية عند تفعيل السوبر."
+            )
+            return True
+
+        rank_list_commands = {advanced.normalize_text(group): group for group in advanced.RANK_GROUPS}
+        if is_group and command in rank_list_commands:
+            if not await _require_admin():
+                return True
+            group = rank_list_commands[command]
+            await msg.reply_text(advanced.format_rank_list(group, advanced.ranks_by_group(custom_ranks, chat.id, group)))
+            return True
+        if is_group and command == "اشراف":
+            if not await _require_admin():
+                return True
+            try:
+                admins = await context.bot.get_chat_administrators(chat.id)
+            except Exception:
+                admins = []
+            lines = ["✦ اشراف المجموعة ✦"]
+            for admin in admins:
+                admin_user = getattr(admin, "user", None)
+                if not admin_user:
+                    continue
+                lines.append(
+                    f"⌯ {admin_user.full_name or admin_user.first_name or admin_user.id} ↢ {admin_user.id} "
+                    f"({advanced.get_rank(custom_ranks, chat.id, admin_user.id)})"
+                )
+            if len(lines) == 1:
+                lines.append("لا توجد بيانات متاحة.")
+            await msg.reply_text("\n".join(lines))
+            return True
+
+        if is_group:
+            clear_match = re.fullmatch(r"مسح\s+(.+)", command)
+            if clear_match:
+                rest = clear_match.group(1).strip()
+                canonical_group = advanced.normalize_rank_group(rest)
+                is_rank_group = advanced.normalize_text(rest) in rank_list_commands
+                is_rank = advanced.normalize_rank(rest) is not None
+                if (is_rank_group or is_rank) and rest not in {"مشرف", "ادمن"}:
+                    if not await _require_admin():
+                        return True
+                    if not is_owner and any(advanced.rank_level(rank) >= 6 for rank in advanced.RANK_GROUPS.get(canonical_group, {canonical_group})):
+                        await msg.reply_text("مسح الرتب العليا للمالك فقط.")
+                        return True
+                    count = advanced.clear_rank_group(custom_ranks, chat.id, canonical_group)
+                    save_data()
+                    await msg.reply_text(f"تم مسح {count} رتبة مخصصة.")
+                    return True
+
+            parsed_rank = advanced.parse_rank_command(raw)
+            legacy_rank_commands = {
+                "رفع مشرف", "رفع ادمن", "ترقية مشرف", "ترقية ادمن", "مشرف", "ادمن",
+                "رفع مشرفين", "رفع ادمنين", "تنزيل مشرف", "ازالة مشرف", "مسح مشرف", "رفع وسيط",
+            }
+            if parsed_rank and command not in legacy_rank_commands:
+                action, rank, target_ref = parsed_rank
+                if rank and action in ("رفع", "ارفع", "تنزيل", "انزل"):
+                    if not await _require_admin():
+                        return True
+                    if not is_owner and advanced.rank_level(rank) >= 6:
+                        await msg.reply_text("تعيين الرتب العليا للمالك فقط.")
+                        return True
+                    target = await _resolve_advanced_target(msg, context, target_ref)
+                    if not target:
+                        await msg.reply_text(
+                            f"اكتب الرتبة وبعدها المعرف، أو رد على رسالة العضو. الأمثلة: رفع {rank} بالرد / رفع {rank} 123456"
+                        )
+                        return True
+                    if target.id in (OWNER_ID, context.bot.id):
+                        await msg.reply_text("لا يمكن تعيين رتبة للمالك أو البوت.")
+                        return True
+                    if action in ("رفع", "ارفع"):
+                        previous = advanced.set_rank(custom_ranks, chat.id, target.id, rank)
+                        save_data()
+                        await msg.reply_text(f"تم تعيين رتبة {_advanced_target_name(target)} من {previous} إلى {rank} ✅")
+                    else:
+                        current = advanced.get_rank(custom_ranks, chat.id, target.id)
+                        if current == "عضو":
+                            await msg.reply_text("لا توجد رتبة مخصصة لهذا العضو.")
+                        elif current != rank:
+                            await msg.reply_text(f"رتبته الحالية {current} وليس {rank}؛ لم يتم التغيير.")
+                        else:
+                            advanced.clear_rank(custom_ranks, chat.id, target.id)
+                            save_data()
+                            await msg.reply_text(f"تم تنزيل رتبة {_advanced_target_name(target)} ✅")
+                    return True
+
+            if command in {"تفعيل رفع مميز تلقائي", "تعطيل رفع مميز تلقائي"}:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["auto_vip"] = command.startswith("تفعيل")
+                save_data()
+                await msg.reply_text("تم تحديث إعداد رفع مميز تلقائي ✅")
+                return True
+            if command == "ارفعني":
+                settings = _advanced_chat_settings(chat.id)
+                if not settings.get("auto_vip"):
+                    await msg.reply_text("رفع مميز تلقائي معطل؛ فعّله مشرف أولًا.")
+                    return True
+                if advanced.rank_level(advanced.get_rank(custom_ranks, chat.id, uid)) >= 1:
+                    await msg.reply_text("لديك رتبة مميزة أو أعلى بالفعل.")
+                    return True
+                advanced.set_rank(custom_ranks, chat.id, uid, "مميز")
+                save_data()
+                await msg.reply_text("تمت ترقيتك إلى مميز ✅ (رتبة بوت فقط، ليست مشرف تيليجرام).")
+                return True
+            if command == "نزلني":
+                if await _is_admin():
+                    await msg.reply_text("أنت مشرف تيليجرام؛ لا يمكن تنزيل صلاحياتك عبر هذا الأمر.")
+                    return True
+                if advanced.clear_rank(custom_ranks, chat.id, uid):
+                    save_data()
+                    await msg.reply_text("تم مسح رتبك المخصصة.")
+                else:
+                    await msg.reply_text("لا توجد رتبة مخصصة لك.")
+                return True
+
+            add_tag_match = re.fullmatch(r"(?:اضف|أضف)\s+تاك\s+([\s\S]+)", raw, flags=re.IGNORECASE)
+            del_tag_match = re.fullmatch(r"(?:حذف|مسح|شيل|احذف|امسح)\s+تاك\s+([\s\S]+)", raw, flags=re.IGNORECASE)
+            if add_tag_match or del_tag_match:
+                if not await _require_admin():
+                    return True
+                if add_tag_match:
+                    result = advanced.add_tag(saved_tags, chat.id, add_tag_match.group(1), uid)
+                    save_data()
+                    if result == "added":
+                        await msg.reply_text("تم حفظ التاك ✅")
+                    elif result == "exists":
+                        await msg.reply_text("هذا التاك موجود بالفعل.")
+                    else:
+                        await msg.reply_text("نص التاك غير صالح.")
+                else:
+                    deleted = advanced.delete_tag(saved_tags, chat.id, del_tag_match.group(1))
+                    save_data()
+                    await msg.reply_text("تم مسح التاك ✅" if deleted else "التاك غير موجود.")
+                return True
+            if command in {"التاكات المضافه", "التاكات المضافة", "تاكاتي"}:
+                if not await _require_admin():
+                    return True
+                entries = advanced.list_tags(saved_tags, chat.id)
+                if not entries:
+                    await msg.reply_text("لا توجد تاكات مضافة في هذه المجموعة.")
+                else:
+                    lines = ["✦ التاكات المضافة ✦"]
+                    lines.extend(f"⌯ {item['text']} ↢ بواسطة {item.get('by')}" for item in entries)
+                    await msg.reply_text("\n".join(lines))
+                return True
+            if command == "مسح التاكات المضافه":
+                if not await _require_admin():
+                    return True
+                cleared = advanced.clear_tags(saved_tags, chat.id)
+                save_data()
+                await msg.reply_text("تم مسح كل التاكات." if cleared else "لا توجد تاكات لمسحها.")
+                return True
+
+            admin_tag_match = re.fullmatch(r"تاك\s+للمشرفين(?:\s+([\s\S]+))?", raw, flags=re.IGNORECASE)
+            if admin_tag_match:
+                if not await _require_admin():
+                    return True
+                try:
+                    admins = await context.bot.get_chat_administrators(chat.id)
+                except Exception:
+                    admins = []
+                records = []
+                for admin in admins:
+                    admin_user = getattr(admin, "user", None)
+                    if admin_user and not admin_user.is_bot:
+                        records.append((admin_user.id, admin_user.full_name or admin_user.first_name or str(admin_user.id)))
+                await _send_advanced_mentions(chat.id, records, admin_tag_match.group(1) or "", context, uid)
+                return True
+            limited_tag_match = re.fullmatch(r"تاك\s*\+\s*(\d{1,3})", raw)
+            if limited_tag_match:
+                if not await _require_admin():
+                    return True
+                limit = int(limited_tag_match.group(1))
+                if limit < 1:
+                    await msg.reply_text("اكتب عددًا أكبر من صفر.")
+                    return True
+                registry = chat_member_registry.get(chat.id, {}) or {}
+                records = [
+                    (int(user_id), str(record.get("name") or user_id))
+                    for user_id, record in registry.items()
+                    if not record.get("is_bot")
+                ]
+                records.sort(key=lambda item: float(registry[item[0]].get("last_seen", 0)), reverse=True)
+                await _send_advanced_mentions(chat.id, records[:limit], "", context, uid)
+                return True
+            all_tag_match = re.fullmatch(r"تاك\s+للكل(?:\s+([\s\S]+))?", raw, flags=re.IGNORECASE)
+            if all_tag_match:
+                if not await _require_admin():
+                    return True
+                override_text = "تاك" + (f" {all_tag_match.group(1)}" if all_tag_match.group(1) else "")
+                return await handle_mass_mention(update, context, text_override=override_text)
+            mention_match = re.fullmatch(r"تاك(?:\s+([\s\S]+))?", raw, flags=re.IGNORECASE)
+            if mention_match:
+                header = (mention_match.group(1) or "").strip()
+                if header:
+                    item = advanced.find_tag(saved_tags, chat.id, header)
+                    if item:
+                        await msg.reply_text(item["text"])
+                        return True
+                return False
+
+            if command in {"تفعيل all", "تعطيل all", "تفعيل التاك", "تعطيل التاك"}:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["mass_mentions_enabled"] = command.startswith("تفعيل")
+                save_data()
+                await msg.reply_text("تم تحديث إعداد التاك ✅")
+                return True
+
+            if command in {"ترند", "ترند اليوم"}:
+                day = datetime.now(timezone.utc).date().isoformat()
+                await msg.reply_text(advanced.format_trend(
+                    "ترند اليوم",
+                    advanced.trend_leaderboard(trend_stats, chat.id, day=day),
+                    advanced.trend_totals(trend_stats, chat.id, day=day),
+                ))
+                return True
+            if command == "التفاعل":
+                day = datetime.now(timezone.utc).date().isoformat()
+                totals = advanced.trend_totals(trend_stats, chat.id, day=day)
+                await msg.reply_text(f"✦ التفاعل ✦\nرسائل اليوم: {totals['messages']}\nالأعضاء النشطون: {totals['members']}")
+                return True
+            if command == "تصفير الترند":
+                if not await _require_admin():
+                    return True
+                advanced.reset_trend(trend_stats, chat.id)
+                save_data()
+                await msg.reply_text("تم تصفير ترند هذه المجموعة.")
+                return True
+            if command in {"تفعيل ترند", "تعطيل ترند"}:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["trend_enabled"] = command.startswith("تفعيل")
+                save_data()
+                await msg.reply_text("تم تحديث إعداد الترند ✅")
+                return True
+            if command == "اعدادات الترند":
+                settings = _advanced_chat_settings(chat.id)
+                await msg.reply_text(
+                    f"✦ اعدادات الترند ✦\nتسجيل الترند: {'مفعّل' if settings.get('trend_enabled', True) else 'معطّل'}\n"
+                    f"التاك: {'مفعّل' if settings.get('mass_mentions_enabled', True) else 'معطّل'}"
+                )
+                return True
+
+        if command in id_setting_commands or command == "اعدادات الايدي" or command in immutable_id_commands:
+            if is_group and not await _require_admin():
+                return True
+            settings = _advanced_chat_settings(chat.id)
+            if command == "اعدادات الايدي":
+                await msg.reply_text(
+                    f"✦ اعدادات الايدي ✦\nإظهار الايدي: {'مفعّل' if settings.get('id_enabled', True) else 'معطّل'}\n"
+                    f"الايدي بالصوره: {'مفعّل' if settings.get('id_photo') else 'معطّل'}\n"
+                    "معرف تيليجرام الحقيقي ثابت ولا يمكن تغييره."
+                )
+                return True
+            if command in immutable_id_commands:
+                await msg.reply_text("معرف تيليجرام الحقيقي ثابت ولا يمكن تغييره أو مسحه؛ استخدم ايدي لعرضه.")
+                return True
+            field, value = id_setting_commands[command]
+            settings[field] = value
+            if field == "id_photo" and value:
+                settings["id_enabled"] = True
+            save_data()
+            await msg.reply_text("تم حفظ إعداد الايدي ✅")
+            return True
+
+        if is_private and command == "اطردني":
+            await msg.reply_text("أمر اطردني متاح داخل الجروبات فقط.")
+            return True
+        if profile_action:
+            await _handle_profile(profile_action)
+            return True
+        return False
 
     async def handle_extended_suite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
         msg = update.message
@@ -16728,7 +17382,7 @@ try:
             return None
 
     MASS_MENTION_PATTERN = re.compile(
-        r"^\s*(?:تاك|@الكل|@all)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]+))?\s*$",
+        r"^\s*(?:تاك|@الكل|@all|all)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]+))?\s*$",
         re.IGNORECASE,
     )
     MASS_MENTION_BATCH_SIZE = 6
@@ -16826,11 +17480,11 @@ try:
             )
         return True
 
-    async def handle_mass_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    async def handle_mass_mention(update: Update, context: ContextTypes.DEFAULT_TYPE, text_override=None) -> bool:
         msg = update.message
         if not msg or update.effective_chat.type not in ("group", "supergroup"):
             return False
-        text = (msg.text or "").strip()
+        text = (text_override if text_override is not None else (msg.text or "")).strip()
         if not text:
             return False
         match = MASS_MENTION_PATTERN.match(text)
@@ -16843,6 +17497,9 @@ try:
         if uid != OWNER_ID and uid not in admins_list and not await is_admin(update, context, uid):
             return False
         chat_id = int(msg.chat_id)
+        if not _advanced_chat_settings(chat_id).get("mass_mentions_enabled", True):
+            await msg.reply_text("أمر التاك معطل في هذه المجموعة؛ فعّله مشرف أولًا.")
+            return True
         now = time.monotonic()
         last_use = float(mass_mention_cooldowns.get(chat_id, 0.0))
         if now - last_use < MASS_MENTION_COOLDOWN:
@@ -16891,10 +17548,10 @@ try:
         header = (match.group(1) or "").strip()
         rich_header = ""
         try:
-            full_html = msg.text_html_urled or ""
+            full_html = "" if text_override is not None else (msg.text_html_urled or "")
         except Exception:
             full_html = ""
-        prefix = msg.text[: match.start(1)] if match.group(1) is not None else msg.text
+        prefix = text[: match.start(1)] if match.group(1) is not None else text
         if full_html and full_html.startswith(prefix):
             rich_header = full_html[len(prefix):].strip()
         if not rich_header and header:
@@ -16967,21 +17624,46 @@ try:
         return True
 
     async def handle_username_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-        """يعرض بيانات الحساب العامة فقط عند كتابة كشف @username."""
+        """يعرض بيانات الحساب العامة فقط عند كتابة كشف أو فحص @username."""
         message = update.message
         if not message or not message.text:
             return False
         text = message.text.strip()
         command_match = re.fullmatch(
-            r"(?:/)?كشف(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?",
+            r"(?:/)?(?P<command>كشف|فحص)(?:@[A-Za-z0-9_]+)?(?:\s+(?P<target>.*))?",
             text,
             flags=re.IGNORECASE | re.DOTALL,
         )
         if not command_match:
             return False
-        target = (command_match.group(1) or "").strip()
+        target = (command_match.group("target") or "").strip()
+        if command_match.group("command") == "فحص":
+            actor = update.effective_user
+            chat = update.effective_chat
+            allowed = False
+            if actor:
+                try:
+                    allowed = (
+                        actor.id == int(OWNER_ID)
+                        or actor.id in admins_list
+                        or await is_admin(update, context, actor.id)
+                    )
+                except Exception:
+                    allowed = actor.id == int(OWNER_ID) or actor.id in admins_list
+                if not allowed and chat.type in ("group", "supergroup"):
+                    settings = _advanced_chat_settings(chat.id)
+                    rank = advanced.get_rank(custom_ranks, chat.id, actor.id)
+                    allowed = bool(
+                        settings.get("super_enabled", False)
+                        and advanced.rank_level(rank) >= 4
+                    )
+            if not allowed:
+                await message.reply_text(
+                    "أمر فحص متاح للمالك والمشرفين، وللرتب العالية عند تفعيل وضع السوبر."
+                )
+                return True
         if not target:
-            await message.reply_text("اكتب اليوزر بعد الأمر، مثل: كشف @username")
+            await message.reply_text("اكتب اليوزر بعد الأمر، مثل: كشف @username أو فحص @username")
             return True
         if any(char.isspace() for char in target):
             if target.startswith("@"):
@@ -17018,7 +17700,7 @@ try:
                 "<b>معلومات المستخدم العامة</b>",
                 f"<b>الاسم:</b> {html.escape(str(full_name))}",
                 f"<b>اليوزر:</b> <code>@{html.escape(str(resolved_username))}</code>",
-                f"<b>المعرف:</b> <code>{int(user.id)}</code>",
+                f"<b>المعرف:</b> <code>{int(info.id)}</code>",
                 f"<b>النوع:</b> {user_kind}",
             ]
             if re.fullmatch(r"[A-Za-z0-9_]{5,32}", str(resolved_username)):
@@ -17445,6 +18127,25 @@ try:
             return
         if active_settings_chat != update.effective_chat.id:
             activate_chat_settings(update.effective_chat.id)
+        inviter = update.effective_user
+        if inviter and not inviter.is_bot:
+            inviter_name = (
+                getattr(inviter, "full_name", None)
+                or getattr(inviter, "first_name", None)
+                or str(inviter.id)
+            )
+            inviter_changed = False
+            for member in update.message.new_chat_members:
+                if not member or member.is_bot or member.id == inviter.id:
+                    continue
+                user_inviters[str(member.id)] = {
+                    "by": int(inviter.id),
+                    "name": inviter_name,
+                    "chat_id": int(update.effective_chat.id),
+                }
+                inviter_changed = True
+            if inviter_changed:
+                save_data()
         # نُبقي رسالة انضمام العضو حتى يرد عليها الترحيب مباشرة
         for m in update.message.new_chat_members:
             _remember_chat_member(update.effective_chat.id, m)
@@ -18030,6 +18731,21 @@ try:
                 print("[FLOW] DROPPED: check_protection", flush=True)
                 return
             protection_checked = True
+            if (
+                not update.effective_user.is_bot
+                and uid != int(OWNER_ID)
+                and not update.message.new_chat_members
+                and not update.message.left_chat_member
+                and _advanced_chat_settings(update.effective_chat.id).get("trend_enabled", True)
+            ):
+                advanced.record_trend(
+                    trend_stats,
+                    update.effective_chat.id,
+                    uid,
+                    getattr(update.effective_user, "full_name", None)
+                    or getattr(update.effective_user, "first_name", None)
+                    or "مستخدم",
+                )
 
         # الفلاتر النشطة تُطبّق قبل معالجة الرسائل كرابط أو بحث أو أمر خاص.
         early_text = (update.message.text or "").strip()
@@ -18038,6 +18754,8 @@ try:
             await _start_flag_quiz(update, context)
             return
         if await _check_flag_quiz_answer(update, context):
+            return
+        if await handle_advanced_suite(update, context):
             return
         if await handle_collect_members_command(update, context):
             return
