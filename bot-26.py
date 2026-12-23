@@ -390,6 +390,12 @@ try:
             settings.setdefault(name, default)
         return settings
 
+    def _normalize_group_command_name(value):
+        value = unicodedata.normalize("NFKC", str(value or "")).strip().lstrip("/")
+        value = "".join(ch for ch in value if not unicodedata.combining(ch))
+        value = value.translate(str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ؤ": "و", "ئ": "ي"}))
+        return re.sub(r"\s+", " ", value).casefold().strip()
+
     def _load_advanced_state(data):
         def as_int(value):
             try:
@@ -527,6 +533,7 @@ try:
                 }
 
     custom_commands = {}  # user_id -> {command: {action, value, enabled}} للجروب المحدد
+    group_custom_commands = {}  # chat_id -> normalized command -> fixed reply entry
     admins_list = []
     users_list = []
     banned_users = {}
@@ -3693,6 +3700,7 @@ try:
     # ── حمايات متقدمة: كابتشا / حسابات جديدة / موافقة البوتات / هدوء / إنذارات / كلمات مخصصة ──
     custom_bad_words = {}        # chat_id(str) -> كلمات ممنوعة مخصصة
     custom_banned_names = {}     # chat_id(str) -> أسماء ممنوعة مخصصة
+    repeat_words = {}            # chat_id(str) -> كلمات تكرار ممنوعة
     bot_exceptions = {}          # chat_id(str) -> [@username, ...] بوتات مستثناة من حماية البوتات
     ai_rules = {}                # chat_id(str) -> قواعد المساعد الذكي (كتم/حظر/حذف/تحذير بكلمة)
     ai_event_rules = {}          # chat_id(str) -> قواعد الأحداث (ترحيب عند الدخول)
@@ -4634,6 +4642,17 @@ try:
                 return str(name)
         return None
 
+    def _text_hits_repeat_words(chat_id, text):
+        words = repeat_words.get(str(chat_id)) or []
+        if not words or not text:
+            return None
+        normalized = _normalize_protection_command(text)
+        for word in words:
+            token = _normalize_protection_command(str(word))
+            if token and token in normalized:
+                return str(word)
+        return None
+
     def _manual_warning_record(chat_id, user_id):
         return manual_warnings.setdefault(
             f"{int(chat_id)}:{int(user_id)}", {"count": 0, "reasons": []}
@@ -4655,6 +4674,7 @@ try:
                 "advanced_settings": advanced_settings,
                 "user_inviters": user_inviters,
                 "custom_commands": custom_commands,
+                "group_custom_commands": group_custom_commands,
                 "welcome_data": welcome_data,
                 "protection_settings": protection_settings,
                 "gifts_storage": gifts_storage,
@@ -4690,6 +4710,7 @@ try:
                 "bank_accounts": {str(k): dict(v) for k, v in bank_accounts.items()},
                 "custom_bad_words": {str(k): list(v) for k, v in custom_bad_words.items()},
                 "custom_banned_names": {str(k): list(v) for k, v in custom_banned_names.items()},
+                "repeat_words": {str(k): list(v) for k, v in repeat_words.items()},
                 "bot_exceptions": {str(k): list(v) for k, v in bot_exceptions.items()},
                 "ai_rules": {str(k): list(v) for k, v in ai_rules.items()},
                 "ai_event_rules": {str(k): list(v) for k, v in ai_event_rules.items()},
@@ -4804,6 +4825,32 @@ try:
                             }
                     except (TypeError, ValueError):
                         continue
+            group_custom_commands.clear()
+            raw_group_commands = data.get("group_custom_commands", {})
+            if isinstance(raw_group_commands, dict):
+                for raw_chat, raw_bucket in raw_group_commands.items():
+                    if not isinstance(raw_bucket, dict):
+                        continue
+                    clean_bucket = {}
+                    for raw_name, raw_entry in raw_bucket.items():
+                        if not isinstance(raw_entry, dict):
+                            continue
+                        name = _normalize_group_command_name(raw_name)
+                        value = str(raw_entry.get("value", ""))[:3900]
+                        if not name or len(name) > 32 or not value:
+                            continue
+                        try:
+                            by = int(raw_entry.get("by", 0) or 0)
+                        except (TypeError, ValueError):
+                            by = 0
+                        clean_bucket[name] = {
+                            "action": "fixed_reply",
+                            "value": value,
+                            "enabled": bool(raw_entry.get("enabled", True)),
+                            "by": by,
+                        }
+                    if clean_bucket:
+                        group_custom_commands[str(raw_chat)] = clean_bucket
             custom_bad_words.clear()
             raw_custom_words = data.get("custom_bad_words", {})
             if isinstance(raw_custom_words, dict):
@@ -4816,6 +4863,15 @@ try:
                 for raw_chat, raw_names in raw_banned_names.items():
                     if isinstance(raw_names, list):
                         custom_banned_names[str(raw_chat)] = [str(n) for n in raw_names][:200]
+            repeat_words.clear()
+            raw_repeat_words = data.get("repeat_words", {})
+            if isinstance(raw_repeat_words, dict):
+                for raw_chat, raw_words in raw_repeat_words.items():
+                    if isinstance(raw_words, list):
+                        repeat_words[str(raw_chat)] = [
+                            str(word).strip() for word in raw_words
+                            if str(word).strip() and len(str(word).strip()) <= 100
+                        ][:200]
             bot_exceptions.clear()
             raw_bot_exceptions = data.get("bot_exceptions", {})
             if isinstance(raw_bot_exceptions, dict):
@@ -8278,6 +8334,169 @@ try:
                 _advanced_chat_settings(chat.id)["bot_replies_enabled"] = command == "تفعيل ردود البوت"
                 save_data()
                 await msg.reply_text("تم تحديث ردود البوت ✅")
+                return True
+
+            command_folded = advanced.normalize_text(command)
+            add_group_command = re.fullmatch(r"اضف\s+امر\s+([\s\S]+)", raw)
+            if add_group_command:
+                if not await _require_admin():
+                    return True
+                payload = add_group_command.group(1).strip()
+                replied = msg.reply_to_message
+                if "|" in payload:
+                    command_name, command_value = payload.split("|", 1)
+                elif replied:
+                    command_name = payload
+                    command_value = replied.text or replied.caption or ""
+                else:
+                    await msg.reply_text("الصيغة: اضف امر <اسم> | <نص الرد>")
+                    return True
+                command_name = _normalize_group_command_name(command_name)
+                command_value = command_value.strip()
+                if (
+                    not command_name
+                    or len(command_name) > 32
+                    or not re.fullmatch(r"[\w\u0600-\u06ff ]+", command_name, re.UNICODE)
+                    or command_name in CUSTOM_COMMAND_RESERVED
+                    or not command_value
+                ):
+                    await msg.reply_text("اسم الأمر أو نص الرد غير صالح، أو الاسم محجوز.")
+                    return True
+                bucket = group_custom_commands.setdefault(str(chat.id), {})
+                bucket[command_name] = {
+                    "action": "fixed_reply",
+                    "value": command_value[:3900],
+                    "enabled": True,
+                    "by": uid,
+                }
+                save_data()
+                await msg.reply_text(f"تم إضافة الأمر /{command_name} لهذا الجروب ✅")
+                return True
+            delete_group_command = re.fullmatch(
+                r"(?:حذف|مسح|شيل)\s+امر\s+(.+)", command_folded
+            )
+            if delete_group_command:
+                if not await _require_admin():
+                    return True
+                command_name = _normalize_group_command_name(delete_group_command.group(1))
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if command_name in bucket:
+                    bucket.pop(command_name, None)
+                    if not bucket:
+                        group_custom_commands.pop(str(chat.id), None)
+                    save_data()
+                    await msg.reply_text("تم حذف الأمر ✅")
+                else:
+                    await msg.reply_text("الأمر غير موجود.")
+                return True
+            toggle_group_command = re.fullmatch(
+                r"(تفعيل|تعطيل)\s+امر\s+(.+)", command_folded
+            )
+            if toggle_group_command:
+                if not await _require_admin():
+                    return True
+                verb, raw_name = toggle_group_command.groups()
+                command_name = _normalize_group_command_name(raw_name)
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if command_name not in bucket:
+                    await msg.reply_text("الأمر غير موجود.")
+                else:
+                    bucket[command_name]["enabled"] = verb == "تفعيل"
+                    save_data()
+                    await msg.reply_text("تم تحديث حالة الأمر ✅")
+                return True
+            if command_folded in {"الاوامر المضافه", "اوامر الجروب المخصصه"}:
+                if not await _require_admin():
+                    return True
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if not bucket:
+                    await msg.reply_text("لا توجد أوامر مضافة في هذا الجروب.")
+                else:
+                    lines = ["✦ الأوامر المضافة ✦"]
+                    lines.extend(
+                        f"⌯ /{name} ↢ {'مفعّل' if item.get('enabled', True) else 'معطّل'}"
+                        for name, item in bucket.items()
+                    )
+                    await msg.reply_text("\n".join(lines))
+                return True
+            if command_folded == "مسح الاوامر المضافه":
+                if not await _require_admin():
+                    return True
+                group_custom_commands.pop(str(chat.id), None)
+                save_data()
+                await msg.reply_text("تم مسح أوامر الجروب المضافة.")
+                return True
+
+            if command_folded == "تكرار":
+                if msg.reply_to_message:
+                    if not await _require_admin():
+                        return True
+                    protection_settings["spam"] = True
+                    save_data()
+                    await msg.reply_text("تم تفعيل حماية التكرار في هذه المجموعة ✅")
+                else:
+                    await msg.reply_text(
+                        f"حماية التكرار: {'مفعّلة' if protection_settings.get('spam') else 'معطّلة'}\n"
+                        "استخدم تكرار بالرد لتفعيلها، أو اضف كلمة تكرار <كلمة>."
+                    )
+                return True
+            if command_folded in {"كلمات التكرار", "قائمة كلمات التكرار"}:
+                if not await _require_admin():
+                    return True
+                entries = repeat_words.get(str(chat.id)) or []
+                await msg.reply_text(
+                    "✦ كلمات التكرار ✦\n"
+                    + ("\n".join(f"⌯ {word} ↢ ممنوع" for word in entries) if entries else "لا توجد كلمات تكرار.")
+                )
+                return True
+            add_repeat_match = re.fullmatch(
+                r"(?:اضف|ضيف)\s+(?:كلمة|كلمه)\s+تكرار\s+([\s\S]+)", raw, flags=re.IGNORECASE
+            )
+            if add_repeat_match:
+                if not await _require_admin():
+                    return True
+                word = " ".join(add_repeat_match.group(1).split())[:100]
+                if not word:
+                    await msg.reply_text("كلمة التكرار غير صالحة.")
+                    return True
+                bucket = repeat_words.setdefault(str(chat.id), [])
+                normalized_word = advanced.normalize_text(word)
+                if any(advanced.normalize_text(item) == normalized_word for item in bucket):
+                    await msg.reply_text("كلمة التكرار مضافة بالفعل.")
+                else:
+                    bucket.append(word)
+                    protection_settings["spam"] = True
+                    save_data()
+                    await msg.reply_text("تمت إضافة كلمة التكرار ✅")
+                return True
+            delete_repeat_match = re.fullmatch(
+                r"(?:مسح|حذف|شيل)\s+كلمه\s+تكرار(?:\s*\+)?\s+(.+)", command_folded
+            )
+            if delete_repeat_match:
+                if not await _require_admin():
+                    return True
+                word = delete_repeat_match.group(1).strip().lstrip("+").strip()
+                bucket = repeat_words.get(str(chat.id)) or []
+                normalized_word = advanced.normalize_text(word)
+                remaining = [
+                    item for item in bucket
+                    if advanced.normalize_text(item) != normalized_word
+                ]
+                if len(remaining) != len(bucket):
+                    repeat_words[str(chat.id)] = remaining
+                    if not remaining:
+                        repeat_words.pop(str(chat.id), None)
+                    save_data()
+                    await msg.reply_text("تم حذف كلمة التكرار ✅")
+                else:
+                    await msg.reply_text("كلمة التكرار غير موجودة.")
+                return True
+            if command_folded == "مسح كلمات التكرار":
+                if not await _require_admin():
+                    return True
+                repeat_words.pop(str(chat.id), None)
+                save_data()
+                await msg.reply_text("تم مسح كلمات التكرار.")
                 return True
 
             settings = _advanced_chat_settings(chat.id)
@@ -12729,11 +12948,7 @@ try:
         "طرد", "كتم", "حظر", "قفل", "فتح", "مطور", "السورس", "سورس",
     }
     def _normalize_custom_command(value):
-        value = unicodedata.normalize("NFKC", str(value or "")).strip().lstrip("/")
-        value = "".join(ch for ch in value if not unicodedata.combining(ch))
-        value = value.translate(str.maketrans({"أ":"ا", "إ":"ا", "آ":"ا", "ٱ":"ا", "ى":"ي", "ؤ":"و", "ئ":"ي"}))
-        value = re.sub(r"\s+", " ", value).casefold().strip()
-        return value
+        return _normalize_group_command_name(value)
     def _custom_commands_for_user(user_id):
         bucket = custom_commands.setdefault(str(int(user_id)), {})
         if not isinstance(bucket, dict):
@@ -17887,6 +18102,8 @@ try:
                 return await reject("ممنوع إرسال الكلمات الإنجليزية ")
 
         if ps.get("spam"):
+            if _text_hits_repeat_words(chat_id, filter_text):
+                return await reject("ممنوع تكرار الكلمة المحددة")
             spam_actor_id = uid if uid is not None else chat_id
             spam_signature = _spam_text_signature(filter_text)
             lm = context.chat_data.setdefault("last_messages", {})
@@ -19127,10 +19344,17 @@ try:
         if not msg or not getattr(msg, "text", None):
             return False
         actor = update.effective_user
-        if not actor:
+        if not actor or actor.is_bot:
             return False
         key = _normalize_custom_command(msg.text)
-        entry = _custom_commands_for_user(actor.id).get(key)
+        message_chat_id = getattr(getattr(msg, "chat", None), "id", None)
+        entry = (
+            group_custom_commands.get(str(message_chat_id), {}).get(key)
+            if message_chat_id is not None
+            else None
+        )
+        if entry is None:
+            entry = _custom_commands_for_user(actor.id).get(key)
         if not entry or not bool(entry.get("enabled", True)):
             return False
         action = entry.get("action")
