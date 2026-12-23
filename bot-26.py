@@ -154,6 +154,11 @@ from custom_welcome import (
     render_custom_welcome, serialize_message_entities,
 )
 from custom_welcome_media import detect_message_media, normalize_custom_media_mode
+from extended_protection import contains_invite_link, has_hashtags, has_persian
+from replies_system import (
+    add_entry, clear_kind, delete_entry, extended_help_text, format_entries,
+    list_kind, match_reply, set_enabled, split_keywords,
+)
 
 _original_callback_edit_message_text = CallbackQuery.edit_message_text
 
@@ -348,6 +353,7 @@ try:
     whisper_bot_username = {"name": ""}
     WHISPER_TRIGGER_WORDS = {"اهمس", "همس", "همسة", "همسه", "اهمسة"}
     quick_replies = {}
+    extended_replies = {}  # chat_id -> الردود الموسعة (عامه/اعضاء/مطور + متعددة)
     custom_commands = {}  # user_id -> {command: {action, value, enabled}} للجروب المحدد
     admins_list = []
     users_list = []
@@ -3444,6 +3450,9 @@ try:
                 "arabic_only": False, "voice": False, "documents": False,
                 "gifs": False, "chat_locked": False, "flash": True,
                 "owner_exempt": True,
+                "invite_links": False, "hashtags": False, "persian": False,
+                "contacts": False, "inline": False, "long_text": False,
+                "long_text_limit": 500, "edits": False, "kickme_enabled": True,
             },
             "required_channels": [],
             "quick_replies": {},
@@ -4451,6 +4460,7 @@ try:
                 "banned_users": {str(k): v for k, v in banned_users.items()},
                 "muted_users": {str(k): v for k, v in muted_users.items()},
                 "quick_replies": quick_replies,
+                "extended_replies": extended_replies,
                 "custom_commands": custom_commands,
                 "welcome_data": welcome_data,
                 "protection_settings": protection_settings,
@@ -4544,6 +4554,7 @@ try:
             banned_users.update({int(k): v for k, v in data.get("banned_users", {}).items()})
             muted_users.update({int(k): v for k, v in data.get("muted_users", {}).items()})
             quick_replies.update(data.get("quick_replies", {}))
+            extended_replies.update(data.get("extended_replies", {}))
             welcome_data.update(data.get("welcome_data", {}))
             protection_settings.update(data.get("protection_settings", {}))
             protection_settings["owner_exempt"] = True
@@ -6740,7 +6751,15 @@ try:
                 return False
 
         aliases = {
-            "links": {"الروابط", "الرابط", "لينكات", "اللينكات", "لينك", "الرسايل اللي فيها روابط"},
+            "links": {"الروابط", "لينكات", "اللينكات", "الرسايل اللي فيها روابط"},
+            "invite_links": {"الرابط", "رابط", "لينك", "اللينك", "رابط الدعوه", "روابط الدعوه", "دعوه"},
+            "hashtags": {"الهشتاق", "الهشتاقات", "هشتاق"},
+            "persian": {"الفارسيه", "الفارسي", "الايراني", "الإيراني"},
+            "contacts": {"الجهات", "جهات الاتصال", "المخاطبين"},
+            "inline": {"الانلاين", "الإنلاين", "الاينلاين"},
+            "long_text": {"الكلام الكثير", "الرسايل الطويله", "النصوص الطويله", "الكلام الطويل"},
+            "edits": {"التعديل", "تعديل الميديا", "تعديل الميديا بالتقييد", "تعديل الوسائط"},
+            "kickme_enabled": {"اطردني"},
             "buttons": {"الازرار", "ازرار", "الكي بورد", "الكيبورد", "الازرار الشفافه"},
             "usernames": {"المعرفات", "المعرف", "اليوزرات", "اليوزر", "المنشنات", "المنشن"},
             "stickers": {"الملصقات", "الاستيكرات", "الستيكرات", "الاستيكر"},
@@ -6752,7 +6771,7 @@ try:
             "porn": {"الاباحي", "الاباحيه", "الاباحيه", "الاباحيه", "العري", "المحتوي الاباحي", "المحتوى الاباحي", "الجنس"},
             "voice": {"الصوت", "الصوتيات", "التسجيلات الصوتيه", "الفويس", "الفويسات"},
             "documents": {"الملفات", "الملف", "المستندات", "المستند"},
-            "gifs": {"الجيف", "الجيفات", "الصور المتحركه", "الصور المتحركة", "الانيميشن"},
+            "gifs": {"الجيف", "الجيفات", "الصور المتحركه", "الصور المتحركة", "الانيميشن", "المتحركات"},
             "forward": {"التوجيه", "الرسائل الموجهه", "الفوروارد", "الفورورد"},
             "bad_words": {"السب", "الشتايم", "الشتم", "الكلام البذيء", "البذاءه", "الالفاظ البذيئه", "الالفاظ البذيئة"},
             "english": {"الانجليزيه", "الانجليزي", "الانجليزية", "الانجليزيه فقط"},
@@ -6760,7 +6779,7 @@ try:
             "spam": {"التكرار", "السبام", "الرسائل المتكرره", "الرسائل المتكررة"},
             "progressive_sanctions": {"العقوبات التدريجيه", "العقوبات التدريجية", "التصعيد العقابي"},
             "join_raid": {"الانضمام الجماعي", "حماية الانضمام", "حماية الانضمام الجماعي", "دخول جماعي", "هجوم الانضمام"},
-            "chat_locked": {"الشات", "المحادثه", "المحادثة", "المجموعه", "الجروب"},
+            "chat_locked": {"الشات", "المحادثه", "المحادثة", "المجموعه", "الجروب", "الدردشه"},
             "flash": {"التفليش", "التصفيه", "التصفية", "الطرد الجماعي"},
             "departed_ban": {"المغادرين", "حظر المغادرين", "المغادرين نهائيا", "المغادرين نهائيًا", "اللي يخرجوا", "الخارجين"},
             "join_captcha": {"الكابتشا", "كابتشا", "التحقق", "التحقق عند الدخول", "التحقق عند الدخول"},
@@ -6846,7 +6865,7 @@ try:
             key = _fuzzy_filter_key(target)
         # في الحمايات: إيقاف/وقف الشيء يعني منعه وتشغيل الفلتر، وليس تعطيل الحماية
         enable = verb in ("قفل", "اقفل", "تفعيل", "تشغيل", "ايقاف", "وقف", "اوقف", "امنع", "منع", "حجب")
-        if target in {"الحمايه", "الحماية", "كل الحمايات", "كل الحمايه", "الفلاتر"}:
+        if target in {"الحمايه", "الحماية", "كل الحمايات", "كل الحمايه", "الفلاتر", "الكل"}:
             keys = [k for k in aliases if k not in {"chat_locked", "flash", "progressive_sanctions", "join_raid"}]
             for key_name in keys:
                 protection_settings[key_name] = enable
@@ -7157,6 +7176,196 @@ try:
             if deleted >= amount:
                 break
         return deleted
+
+    async def handle_extended_suite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+        msg = update.message
+        chat = update.effective_chat
+        if not msg or not chat or chat.type not in ("group", "supergroup"):
+            return False
+        user = update.effective_user
+        if not user or user.is_bot:
+            return False
+        raw = (msg.text or "").strip()
+        if not raw:
+            return False
+        uid = user.id
+        if active_settings_chat != chat.id:
+            activate_chat_settings(chat.id)
+        command = _normalize_protection_command(raw)
+        is_owner = uid == OWNER_ID
+        _admin_state = {"value": None}
+
+        async def _is_admin():
+            if _admin_state["value"] is None:
+                _admin_state["value"] = is_owner or await _is_protection_admin(chat.id, uid, context)
+            return _admin_state["value"]
+
+        def _usage():
+            return (
+                "الصيغة: اضف رد Keyword | نص الرد\n"
+                "مثال: اضف رد اهلا | اهلا بيك في الجروب\n"
+                "أو رد على رسالة وسيكتب الكلمة فقط وياخذ البوت نصها كرد."
+            )
+
+        def _extract_payload(rest):
+            if "|" in rest:
+                keyword_part, reply_text = rest.split("|", 1)
+                return keyword_part.strip(), reply_text.strip()
+            replied = msg.reply_to_message
+            if replied is not None:
+                replied_text = (replied.text or replied.caption or "").strip()
+                if replied_text:
+                    return rest.strip(), replied_text
+            return None, None
+
+        if command in {"اوامر موسعه", "القائمه الموسعه", "قائمه الاوامر الموسعه"}:
+            await msg.reply_text(extended_help_text())
+            return True
+
+        if command == "اطردني":
+            if not protection_settings.get("kickme_enabled", True):
+                await msg.reply_text("امر اطردني معطل في هذه المجموعة.")
+                return True
+            if await _is_admin():
+                await msg.reply_text("المشرفون والمالك لا يمكنهم استخدام اطردني.")
+                return True
+            await msg.reply_text(_helper_style_text("✅ تـم تنفيـذ طلبـك بخروجـك من المجموعـه."))
+            try:
+                await context.bot.ban_chat_member(chat.id, uid)
+            except Exception as exc:
+                print(f"[KICKME] failed chat={chat.id} user={uid}: {type(exc).__name__}", flush=True)
+            return True
+
+        toggle_match = re.fullmatch(r"(تفعيل|تعطيل)\s+(الردود|ردود الاعضاء|ردود المطور)", command)
+        if toggle_match:
+            verb, target = toggle_match.groups()
+            if target == "ردود المطور" and not is_owner:
+                return False
+            if not await _is_admin():
+                return False
+            field = {
+                "الردود": "enabled",
+                "ردود الاعضاء": "member_enabled",
+                "ردود المطور": "dev_enabled",
+            }[target]
+            set_enabled(extended_replies, chat.id, field, verb == "تفعيل")
+            save_data()
+            state = "مفعّل" if verb == "تفعيل" else "معطّل"
+            await msg.reply_text(f"تم {state} {target} في هذه المجموعة ✅")
+            return True
+
+        kind_words = {
+            "رد": "general", "رد متعدد": "multi", "ردي": "member", "رد مطور": "dev",
+        }
+        add_match = re.fullmatch(r"اضف\s+(رد مطور|رد متعدد|ردي|رد)\s+(.+)", command)
+        if add_match:
+            kind_word, rest = add_match.groups()
+            kind = kind_words[kind_word]
+            if kind == "dev" and not is_owner:
+                await msg.reply_text("اضافة ردود المطور للمالك فقط.")
+                return True
+            if kind in ("general", "multi") and not await _is_admin():
+                return False
+            keyword_part, reply_text = _extract_payload(rest)
+            if not keyword_part or not reply_text:
+                await msg.reply_text(_usage())
+                return True
+            keywords = split_keywords(keyword_part) if kind == "multi" else [keyword_part]
+            if kind == "multi" and len(keywords) < 2:
+                await msg.reply_text("الرد المتعدد يحتاج كلمتين على الأقل: اضف رد متعدد ك1، ك2 | النص")
+                return True
+            result = add_entry(extended_replies, chat.id, kind, keywords, reply_text, uid)
+            save_data()
+            if result == "exists":
+                await msg.reply_text("الكلمة موجوده بالفعل، امسح الرد القديم أولًا.")
+            elif result == "invalid":
+                await msg.reply_text(_usage())
+            elif kind == "multi":
+                await msg.reply_text(_helper_style_text(f"✅ تـم حفـظ الـرد المتعدد: {len(keywords)} كـلمات."))
+            else:
+                await msg.reply_text(_helper_style_text("✅ تـم حفـظ الـرد بنجـاح."))
+            return True
+
+        if command in {"الردود", "الردود المتعدده", "ردود المطور", "ردود الاعضاء"}:
+            if command == "ردود المطور":
+                if not is_owner:
+                    return False
+                entries = list_kind(extended_replies, chat.id, "dev")
+                title = "ردود المطور"
+            elif command == "ردود الاعضاء":
+                entries = list_kind(extended_replies, chat.id, "member", by=uid)
+                title = "ردودك من ردود الاعضاء"
+            elif command == "الردود المتعدده":
+                if not await _is_admin():
+                    return False
+                entries = list_kind(extended_replies, chat.id, "multi")
+                title = "الردود المتعدده"
+            else:
+                if not await _is_admin():
+                    return False
+                entries = list_kind(extended_replies, chat.id, "general")
+                title = "الردود"
+            if not entries:
+                await msg.reply_text(f"لا توجد {title} مضافه في هذه المجموعة.")
+            else:
+                await msg.reply_text(format_entries(title, entries))
+            return True
+
+        del_match = re.fullmatch(r"مسح\s+(رد مطور|رد متعدد|ردي|رد)\s*(.*)", command)
+        if del_match:
+            kind_word, rest = del_match.groups()
+            kind = kind_words[kind_word]
+            if kind == "dev" and not is_owner:
+                return False
+            if kind in ("general", "multi") and not await _is_admin():
+                return False
+            if kind == "member" and not rest:
+                count = clear_kind(extended_replies, chat.id, "member", by=uid)
+                save_data()
+                await msg.reply_text(
+                    f"تم مسح {count} من ردودك." if count else "لا توجد ردود لك لمسحها."
+                )
+                return True
+            if not rest:
+                await msg.reply_text("اكتب كلمة الرد المطلوب مسحها: مسح رد Keyword")
+                return True
+            deleted = delete_entry(
+                extended_replies, chat.id, kind, rest.strip(),
+                by=uid if kind == "member" else None,
+            )
+            save_data()
+            await msg.reply_text("تم مسح الرد ✅" if deleted else "الرد غير موجود.")
+            return True
+
+        if command in {"مسح الردود", "مسح الردود المتعدده", "مسح ردود المطور"}:
+            if command == "مسح ردود المطور":
+                if not is_owner:
+                    return False
+                kind = "dev"
+            elif command == "مسح الردود المتعدده":
+                if not await _is_admin():
+                    return False
+                kind = "multi"
+            else:
+                if not await _is_admin():
+                    return False
+                kind = "general"
+            count = clear_kind(extended_replies, chat.id, kind)
+            save_data()
+            await msg.reply_text(f"تم مسح {count} رد.")
+            return True
+
+        if raw.startswith("/"):
+            return False
+        hit = match_reply(extended_replies, chat.id, raw)
+        if hit:
+            _kind, entry = hit
+            try:
+                await msg.reply_text(entry["text"])
+            except Exception:
+                pass
+            return True
+        return False
 
     async def handle_admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
         global flash_threshold, flash_window_seconds
@@ -15846,7 +16055,8 @@ try:
         filter_names = (
             "links", "buttons", "usernames", "stickers", "custom_emoji", "other_bots", "rich_message", "photos", "videos", "porn",
             "voice", "documents", "gifs", "forward", "bad_words", "english",
-            "arabic_only", "spam",
+            "arabic_only", "spam", "invite_links", "hashtags", "persian",
+            "contacts", "inline", "long_text",
         )
         filter_enabled = any(ps.get(name) for name in filter_names) or targeted_admin_insult
         if not (
@@ -16326,6 +16536,18 @@ try:
         caption = (msg.caption or "").strip()
         if ps.get("links") and _message_contains_link(msg, text or caption):
             return await reject("ممنوع إرسال الروابط ")
+        if ps.get("invite_links") and contains_invite_link(text or caption):
+            return await reject("ممنوع إرسال روابط الدعوات ")
+        if ps.get("hashtags") and has_hashtags(text or caption):
+            return await reject("ممنوع إرسال الهشتاقات ")
+        if ps.get("persian") and has_persian(text or caption):
+            return await reject("ممنوع الكتابة بالفارسية ")
+        if ps.get("contacts") and msg.contact:
+            return await reject("ممنوع إرسال جهات الاتصال ")
+        if ps.get("inline") and getattr(msg, "via_bot", None) is not None:
+            return await reject("ممنوع إرسال رسائل الانلاين ")
+        if ps.get("long_text") and len(text or caption) >= int(ps.get("long_text_limit", 500) or 500):
+            return await reject("ممنوع إرسال الكلام الكثير ")
 
         # تطبق فلاتر النص على الرسائل وتعليقات الوسائط في الجروبات والقنوات.
         filter_text = text or caption
@@ -17833,6 +18055,8 @@ try:
         print(f"[FLOW] admin_handled={admin_command_handled}", flush=True)
         if admin_command_handled:
             return
+        if await handle_extended_suite(update, context):
+            return
         # لا نسمح لمعالج الصوت بالتقاط أوامر الحماية حتى لو كان منفذ الأمر غير مشرف.
         protection_shape = _normalize_protection_command(update.message.text or "")
         if re.fullmatch(r"(قفل|اقفل|فتح|افتح|تفعيل|تشغيل|تعطيل|ايقاف|وقف)\s+.+", protection_shape):
@@ -19084,6 +19308,26 @@ try:
         app.add_handler(CommandHandler("help", help_command))
         app.add_handler(CommandHandler("m", owner_menu_command))
         app.add_handler(CallbackQueryHandler(button_handler))
+        async def edited_messages_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            msg = update.edited_message
+            chat = update.effective_chat
+            if not msg or not chat or chat.type not in ("group", "supergroup"):
+                return
+            if active_settings_chat != chat.id:
+                activate_chat_settings(chat.id)
+            if not protection_settings.get("edits"):
+                return
+            user = update.effective_user
+            if user and (user.is_bot or user.id == OWNER_ID or user.id in admins_list):
+                return
+            if user and await _is_protection_admin(chat.id, user.id, context):
+                return
+            try:
+                await msg.delete()
+                print(f"[EDITS] تم حذف رسالة معدلة chat={chat.id} user={getattr(user, 'id', None)}", flush=True)
+            except Exception:
+                pass
+        app.add_handler(TypeHandler(Update, edited_messages_guard), group=-3)
         app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_member_msg))
         app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, handle_left_member_msg))
         app.add_handler(ChatMemberHandler(handle_new_member_status, ChatMemberHandler.CHAT_MEMBER))
