@@ -59,6 +59,15 @@ def normalize_text(value):
     return " ".join(text.split())
 
 
+def normalize_command(value):
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    text = text.translate(str.maketrans({
+        "أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ؤ": "و", "ئ": "ي",
+    }))
+    text = re.sub(r"[ًٌٍَُِّْـ]", "", text)
+    return " ".join(text.split())
+
+
 def normalize_rank(value):
     normalized = normalize_text(value).lstrip("/@").strip()
     for alias, canonical in RANK_ALIASES.items():

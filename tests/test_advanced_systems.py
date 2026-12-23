@@ -34,6 +34,11 @@ class RankTests(unittest.TestCase):
         self.assertEqual(advanced.parse_rank_command("رفع @user مدير"), ("رفع", "مدير", "@user"))
         self.assertIsNone(advanced.parse_rank_command("مسح 20"))
 
+    def test_command_normalization_preserves_ta_marbuta(self):
+        self.assertEqual(advanced.normalize_command("اوامر متقدمة"), "اوامر متقدمة")
+        self.assertEqual(advanced.normalize_command("النبذات الممنوعة"), "النبذات الممنوعة")
+        self.assertEqual(advanced.normalize_text("النبذات الممنوعة"), "النبذات الممنوعه")
+
 
 class TagTests(unittest.TestCase):
     def setUp(self):
