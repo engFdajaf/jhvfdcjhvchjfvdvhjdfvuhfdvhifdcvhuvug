@@ -124,10 +124,18 @@ class _SecretRedactingStream:
     def __init__(self, stream, secret):
         self._stream = stream
         self._secret = secret
+        self._additional_secrets = set()
+
+    def add_secret(self, secret):
+        if secret:
+            self._additional_secrets.add(str(secret))
 
     def write(self, text):
-        if self._secret and isinstance(text, str):
-            text = text.replace(self._secret, "[REDACTED_TELEGRAM_TOKEN]")
+        if isinstance(text, str):
+            if self._secret:
+                text = text.replace(self._secret, "[REDACTED_TELEGRAM_TOKEN]")
+            for secret in list(self._additional_secrets):
+                text = text.replace(secret, "[REDACTED]")
         return self._stream.write(text)
 
     def __getattr__(self, name):
@@ -154,6 +162,14 @@ from custom_welcome import (
     render_custom_welcome, serialize_message_entities,
 )
 from custom_welcome_media import detect_message_media, normalize_custom_media_mode
+from extended_protection import contains_invite_link, has_hashtags, has_persian
+from replies_system import (
+    add_entry, clear_kind, delete_entry, extended_help_text, format_entries,
+    list_kind, match_reply, set_enabled, split_keywords,
+)
+import advanced_systems as advanced
+import suite_extras as suite_extras
+import google_ai_images as google_images
 
 _original_callback_edit_message_text = CallbackQuery.edit_message_text
 
@@ -187,8 +203,9 @@ try:
     import re
     import asyncio
     import time
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     from zoneinfo import ZoneInfo
+
 
     # ── توافق: تليجرام الرسمي مايدعمش تلوين الأزرار ولا أيقونة
     class InlineKeyboardButton(_BaseInlineKeyboardButton):
@@ -213,6 +230,7 @@ try:
         if _OWNER_ID_RAW.isdecimal() and int(_OWNER_ID_RAW) > 0
         else 0
     )
+    owner_display_name = "المالك"
     DEVELOPER_ID = OWNER_ID
     FIRE_EFFECT = "5104841245755180586"
     TON_API_URL = "https://tonapi.io/v2/accounts/"
@@ -290,6 +308,8 @@ try:
     waiting_for_assistant = {}
     waiting_for_voice_api_config = {}
     waiting_for_voice_api_test = set()
+    waiting_for_google_ai_config = {}
+    google_ai_generation_last = {}
     assistant_login_states = {}
     waiting_for_user_message = {}
     waiting_for_cookie_upload = {}  # uid -> youtube / fragment
@@ -348,7 +368,191 @@ try:
     whisper_bot_username = {"name": ""}
     WHISPER_TRIGGER_WORDS = {"اهمس", "همس", "همسة", "همسه", "اهمسة"}
     quick_replies = {}
+    extended_replies = {}  # chat_id -> الردود الموسعة (عامه/اعضاء/مطور + متعددة)
+    custom_ranks = {}       # chat_id -> {user_id: rank} — رتب بوت مخصصة، ليست صلاحيات تيليجرام
+    saved_tags = {}         # chat_id -> saved tag records
+    trend_stats = {}        # chat_id -> daily message leaderboard
+    advanced_settings = {}  # chat_id -> super/trend/mention/profile settings
+    user_inviters = {}      # user_id -> inviter record for «منو ضافني»
+    DEFAULT_ADVANCED_SETTINGS = {
+        "super_enabled": False,
+        "trend_enabled": True,
+        "mass_mentions_enabled": True,
+        "auto_vip": False,
+        "id_enabled": True,
+        "id_photo": False,
+        "warning_enabled": True,
+        "secondary_welcome": False,
+        "bot_replies_enabled": True,
+        "auto_clean_enabled": False,
+        "auto_clean_count": 10,
+        "auto_clean_interval": 300,
+        "auto_clean_time": "03:00",
+        "auto_clean_time_enabled": False,
+        "night_enabled": False,
+        "night_start": "22:00",
+        "night_end": "06:00",
+        "link_cleanup_limit": 50,
+        "youtube_enabled": True,
+        "group_link": "",
+        "group_link_enabled": False,
+    }
+
+    def _advanced_chat_settings(chat_id):
+        key = str(int(chat_id))
+        settings = advanced_settings.setdefault(key, {})
+        for name, default in DEFAULT_ADVANCED_SETTINGS.items():
+            settings.setdefault(name, default)
+        return settings
+
+    def _normalize_group_command_name(value):
+        value = unicodedata.normalize("NFKC", str(value or "")).strip().lstrip("/")
+        value = "".join(ch for ch in value if not unicodedata.combining(ch))
+        value = value.translate(str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ؤ": "و", "ئ": "ي"}))
+        return re.sub(r"\s+", " ", value).casefold().strip()
+
+    def _load_advanced_state(data):
+        def as_int(value):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+
+        def positive_int(value):
+            number = as_int(value)
+            return number if number is not None and number > 0 else None
+
+        custom_ranks.clear()
+        raw_ranks = data.get("custom_ranks", {})
+        if isinstance(raw_ranks, dict):
+            for raw_chat, raw_bucket in raw_ranks.items():
+                chat_id = as_int(raw_chat)
+                if chat_id is None or not isinstance(raw_bucket, dict):
+                    continue
+                clean_bucket = {}
+                for raw_user, raw_rank in raw_bucket.items():
+                    user_id = positive_int(raw_user)
+                    rank = advanced.normalize_rank(raw_rank)
+                    if user_id is None or not rank or rank == "عضو":
+                        continue
+                    clean_bucket[str(user_id)] = rank
+                if clean_bucket:
+                    custom_ranks[str(chat_id)] = clean_bucket
+
+        saved_tags.clear()
+        raw_tags = data.get("saved_tags", {})
+        if isinstance(raw_tags, dict):
+            for raw_chat, raw_bucket in raw_tags.items():
+                chat_id = as_int(raw_chat)
+                if chat_id is None or not isinstance(raw_bucket, list):
+                    continue
+                clean_bucket = []
+                for raw_tag in raw_bucket:
+                    if not isinstance(raw_tag, dict):
+                        continue
+                    tag_text = " ".join(str(raw_tag.get("text", "")).split())
+                    if not tag_text or len(tag_text) > 500:
+                        continue
+                    by = positive_int(raw_tag.get("by")) or 0
+                    created = raw_tag.get("created")
+                    clean_bucket.append({
+                        "text": tag_text,
+                        "by": by,
+                        "created": created if isinstance(created, str) and len(created) <= 80 else "",
+                    })
+                if clean_bucket:
+                    saved_tags[str(chat_id)] = clean_bucket
+
+        trend_stats.clear()
+        raw_trends = data.get("trend_stats", {})
+        if isinstance(raw_trends, dict):
+            for raw_chat, raw_chat_trend in raw_trends.items():
+                chat_id = as_int(raw_chat)
+                if chat_id is None or not isinstance(raw_chat_trend, dict):
+                    continue
+                day = raw_chat_trend.get("day")
+                raw_users = raw_chat_trend.get("users")
+                if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                    continue
+                if not isinstance(raw_users, dict):
+                    continue
+                clean_users = {}
+                for raw_user, raw_record in raw_users.items():
+                    user_id = positive_int(raw_user)
+                    if user_id is None or not isinstance(raw_record, dict):
+                        continue
+                    count = raw_record.get("count", 0)
+                    if isinstance(count, bool) or not isinstance(count, (int, float)) or count < 0:
+                        continue
+                    name = raw_record.get("name")
+                    last = raw_record.get("last", 0)
+                    try:
+                        last = max(0.0, float(last or 0))
+                    except (TypeError, ValueError):
+                        last = 0.0
+                    clean_users[str(user_id)] = {
+                        "count": int(count),
+                        "name": name if isinstance(name, str) and len(name) <= 100 else "مستخدم",
+                        "last": last,
+                    }
+                if clean_users:
+                    trend_stats[str(chat_id)] = {"day": day, "users": clean_users}
+
+        advanced_settings.clear()
+        raw_settings = data.get("advanced_settings", {})
+        if isinstance(raw_settings, dict):
+            for raw_chat, raw_chat_settings in raw_settings.items():
+                chat_id = as_int(raw_chat)
+                if chat_id is None or not isinstance(raw_chat_settings, dict):
+                    continue
+                clean_settings = {}
+                for key, default in DEFAULT_ADVANCED_SETTINGS.items():
+                    value = raw_chat_settings.get(key)
+                    if isinstance(default, bool):
+                        if isinstance(value, bool):
+                            clean_settings[key] = value
+                    elif isinstance(default, int):
+                        if isinstance(value, (int, float)) and not isinstance(value, bool):
+                            number = int(value)
+                            if key == "auto_clean_count":
+                                number = max(1, min(100, number))
+                            elif key == "auto_clean_interval":
+                                number = max(30, min(86400, number))
+                            elif key == "link_cleanup_limit":
+                                number = max(1, min(100, number))
+                            clean_settings[key] = number
+                    elif isinstance(default, str) and isinstance(value, str):
+                        if key in {"auto_clean_time", "night_start", "night_end"}:
+                            clock = suite_extras.parse_clock(value)
+                            if clock:
+                                clean_settings[key] = clock
+                        elif key == "group_link":
+                            link = suite_extras.normalize_group_link(value)
+                            if link:
+                                clean_settings[key] = link
+                if clean_settings:
+                    advanced_settings[str(chat_id)] = clean_settings
+
+        user_inviters.clear()
+        raw_inviters = data.get("user_inviters", {})
+        if isinstance(raw_inviters, dict):
+            for raw_user, raw_record in raw_inviters.items():
+                user_id = positive_int(raw_user)
+                if user_id is None or not isinstance(raw_record, dict):
+                    continue
+                by = positive_int(raw_record.get("by"))
+                if by is None:
+                    continue
+                chat_id = as_int(raw_record.get("chat_id")) or 0
+                name = raw_record.get("name")
+                user_inviters[str(user_id)] = {
+                    "by": by,
+                    "name": name if isinstance(name, str) and len(name) <= 100 else "مستخدم",
+                    "chat_id": chat_id,
+                }
+
     custom_commands = {}  # user_id -> {command: {action, value, enabled}} للجروب المحدد
+    group_custom_commands = {}  # chat_id -> normalized command -> fixed reply entry
     admins_list = []
     users_list = []
     banned_users = {}
@@ -384,6 +588,7 @@ try:
     # آخر معرفات رسائل الجروبات لحظة بلحظة — Bot API و MTProto للبوتات ممنوعين
     # من قراءة السجل (BotMethodInvalidError)، فالتتبع الحيوي هو الطريقة الرسمية.
     recent_group_messages = defaultdict(lambda: deque(maxlen=300))
+    recent_group_message_details = defaultdict(lambda: deque(maxlen=300))
     recent_channel_posts = defaultdict(lambda: deque(maxlen=5000))
     channel_monitor_notices = set()
     active_settings_chat = None
@@ -460,6 +665,31 @@ try:
         if not voice_api_hash_is_valid(api_hash):
             return "API Hash يجب أن يتكون من 32 خانة سداسية عشرية."
         return ""
+
+    GOOGLE_AI_API_KEY_DEFAULT = (
+        os.getenv("GOOGLE_AI_API_KEY", "") or os.getenv("GEMINI_API_KEY", "")
+    ).strip()
+    GOOGLE_AI_API_KEY_CONFIG = ""
+    GOOGLE_AI_IMAGE_MODEL = google_images.normalize_model(
+        os.getenv("GOOGLE_AI_IMAGE_MODEL", google_images.DEFAULT_MODEL)
+    )
+
+    def get_google_ai_credentials():
+        return GOOGLE_AI_API_KEY_CONFIG or GOOGLE_AI_API_KEY_DEFAULT, GOOGLE_AI_IMAGE_MODEL
+
+    def google_ai_api_key_is_valid(value):
+        return google_images.api_key_is_valid(value)
+
+    def _register_google_ai_secret(value):
+        api_key = google_images.normalize_api_key(value)
+        if not api_key:
+            return
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(sys, stream_name)
+            if isinstance(stream, _SecretRedactingStream):
+                stream.add_secret(api_key)
+
+    _register_google_ai_secret(GOOGLE_AI_API_KEY_DEFAULT)
 
     _BOT_DIR = os.path.dirname(os.path.abspath(__file__))
     YT_COOKIES_PATH = os.path.join(_BOT_DIR, "cookies.txt")
@@ -2297,6 +2527,12 @@ try:
 
 
     async def _handle_youtube_video_request(update, context, msg, query: str, auto_stream: bool = False):
+        if not _advanced_chat_settings(msg.chat.id).get("youtube_enabled", True):
+            await context.bot.send_message(
+                chat_id=msg.chat.id,
+                text="أوامر YouTube معطلة في هذه المجموعة. استخدم تفعيل اليوتيوب لتشغيلها.",
+            )
+            return
         actor = update.effective_user or getattr(msg, "from_user", None)
         if actor is None and getattr(update, "channel_post", None) is not None:
             # Channel posts do not normally expose from_user. If the post has
@@ -3444,6 +3680,9 @@ try:
                 "arabic_only": False, "voice": False, "documents": False,
                 "gifs": False, "chat_locked": False, "flash": True,
                 "owner_exempt": True,
+                "invite_links": False, "hashtags": False, "persian": False,
+                "contacts": False, "inline": False, "long_text": False,
+                "long_text_limit": 500, "edits": False, "kickme_enabled": True,
             },
             "required_channels": [],
             "quick_replies": {},
@@ -3510,6 +3749,8 @@ try:
 
     # ── حمايات متقدمة: كابتشا / حسابات جديدة / موافقة البوتات / هدوء / إنذارات / كلمات مخصصة ──
     custom_bad_words = {}        # chat_id(str) -> كلمات ممنوعة مخصصة
+    custom_banned_names = {}     # chat_id(str) -> أسماء ممنوعة مخصصة
+    repeat_words = {}            # chat_id(str) -> كلمات تكرار ممنوعة
     bot_exceptions = {}          # chat_id(str) -> [@username, ...] بوتات مستثناة من حماية البوتات
     ai_rules = {}                # chat_id(str) -> قواعد المساعد الذكي (كتم/حظر/حذف/تحذير بكلمة)
     ai_event_rules = {}          # chat_id(str) -> قواعد الأحداث (ترحيب عند الدخول)
@@ -4437,6 +4678,31 @@ try:
                 return str(word)
         return None
 
+    def _custom_names_for(chat_id):
+        return custom_banned_names.get(str(chat_id)) or []
+
+    def _text_hits_custom_names(chat_id, text):
+        names = _custom_names_for(chat_id)
+        if not names or not text:
+            return None
+        normalized = _normalize_protection_command(text)
+        for name in names:
+            token = _normalize_protection_command(str(name))
+            if token and token in normalized:
+                return str(name)
+        return None
+
+    def _text_hits_repeat_words(chat_id, text):
+        words = repeat_words.get(str(chat_id)) or []
+        if not words or not text:
+            return None
+        normalized = _normalize_protection_command(text)
+        for word in words:
+            token = _normalize_protection_command(str(word))
+            if token and token in normalized:
+                return str(word)
+        return None
+
     def _manual_warning_record(chat_id, user_id):
         return manual_warnings.setdefault(
             f"{int(chat_id)}:{int(user_id)}", {"count": 0, "reasons": []}
@@ -4451,7 +4717,14 @@ try:
                 "banned_users": {str(k): v for k, v in banned_users.items()},
                 "muted_users": {str(k): v for k, v in muted_users.items()},
                 "quick_replies": quick_replies,
+                "extended_replies": extended_replies,
+                "custom_ranks": custom_ranks,
+                "saved_tags": saved_tags,
+                "trend_stats": trend_stats,
+                "advanced_settings": advanced_settings,
+                "user_inviters": user_inviters,
                 "custom_commands": custom_commands,
+                "group_custom_commands": group_custom_commands,
                 "welcome_data": welcome_data,
                 "protection_settings": protection_settings,
                 "gifts_storage": gifts_storage,
@@ -4473,7 +4746,9 @@ try:
                 "active_assistant": active_assistant,
                 "voice_api_id": VOICE_API_ID_CONFIG,
                 "voice_api_hash": VOICE_API_HASH_CONFIG,
+                "google_ai_api_key": GOOGLE_AI_API_KEY_CONFIG,
                 "owner_banned_users": {str(k): v for k, v in owner_banned_users.items()},
+                "owner_display_name": owner_display_name,
                 "profanity_warning_counts": {
                     f"{chat_id}:{user_id}": int(count)
                     for (chat_id, user_id), count in profanity_warning_counts.items()
@@ -4486,6 +4761,8 @@ try:
                 "mo_coins": {str(k): int(v) for k, v in mo_coins.items()},
                 "bank_accounts": {str(k): dict(v) for k, v in bank_accounts.items()},
                 "custom_bad_words": {str(k): list(v) for k, v in custom_bad_words.items()},
+                "custom_banned_names": {str(k): list(v) for k, v in custom_banned_names.items()},
+                "repeat_words": {str(k): list(v) for k, v in repeat_words.items()},
                 "bot_exceptions": {str(k): list(v) for k, v in bot_exceptions.items()},
                 "ai_rules": {str(k): list(v) for k, v in ai_rules.items()},
                 "ai_event_rules": {str(k): list(v) for k, v in ai_event_rules.items()},
@@ -4531,19 +4808,26 @@ try:
             print(f" خطأ في حفظ البيانات: {e}")
 
     def load_data():
-        global flash_threshold, flash_window_seconds, active_assistant
+        global flash_threshold, flash_window_seconds, active_assistant, owner_display_name
         global channel_security_config_version
-        global VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG
+        global VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG, GOOGLE_AI_API_KEY_CONFIG
         if not os.path.exists(DATA_FILE):
             return
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            saved_owner_display_name = suite_extras.normalize_owner_display_name(
+                data.get("owner_display_name", "")
+            )
+            if saved_owner_display_name:
+                owner_display_name = saved_owner_display_name
             admins_list[:] = data.get("admins_list", [])
             users_list[:] = data.get("users_list", [])
             banned_users.update({int(k): v for k, v in data.get("banned_users", {}).items()})
             muted_users.update({int(k): v for k, v in data.get("muted_users", {}).items()})
             quick_replies.update(data.get("quick_replies", {}))
+            extended_replies.update(data.get("extended_replies", {}))
+            _load_advanced_state(data)
             welcome_data.update(data.get("welcome_data", {}))
             protection_settings.update(data.get("protection_settings", {}))
             protection_settings["owner_exempt"] = True
@@ -4598,12 +4882,53 @@ try:
                             }
                     except (TypeError, ValueError):
                         continue
+            group_custom_commands.clear()
+            raw_group_commands = data.get("group_custom_commands", {})
+            if isinstance(raw_group_commands, dict):
+                for raw_chat, raw_bucket in raw_group_commands.items():
+                    if not isinstance(raw_bucket, dict):
+                        continue
+                    clean_bucket = {}
+                    for raw_name, raw_entry in raw_bucket.items():
+                        if not isinstance(raw_entry, dict):
+                            continue
+                        name = _normalize_group_command_name(raw_name)
+                        value = str(raw_entry.get("value", ""))[:3900]
+                        if not name or len(name) > 32 or not value:
+                            continue
+                        try:
+                            by = int(raw_entry.get("by", 0) or 0)
+                        except (TypeError, ValueError):
+                            by = 0
+                        clean_bucket[name] = {
+                            "action": "fixed_reply",
+                            "value": value,
+                            "enabled": bool(raw_entry.get("enabled", True)),
+                            "by": by,
+                        }
+                    if clean_bucket:
+                        group_custom_commands[str(raw_chat)] = clean_bucket
             custom_bad_words.clear()
             raw_custom_words = data.get("custom_bad_words", {})
             if isinstance(raw_custom_words, dict):
                 for raw_chat, raw_words in raw_custom_words.items():
                     if isinstance(raw_words, list):
                         custom_bad_words[str(raw_chat)] = [str(w) for w in raw_words][:200]
+            custom_banned_names.clear()
+            raw_banned_names = data.get("custom_banned_names", {})
+            if isinstance(raw_banned_names, dict):
+                for raw_chat, raw_names in raw_banned_names.items():
+                    if isinstance(raw_names, list):
+                        custom_banned_names[str(raw_chat)] = [str(n) for n in raw_names][:200]
+            repeat_words.clear()
+            raw_repeat_words = data.get("repeat_words", {})
+            if isinstance(raw_repeat_words, dict):
+                for raw_chat, raw_words in raw_repeat_words.items():
+                    if isinstance(raw_words, list):
+                        repeat_words[str(raw_chat)] = [
+                            str(word).strip() for word in raw_words
+                            if str(word).strip() and len(str(word).strip()) <= 100
+                        ][:200]
             bot_exceptions.clear()
             raw_bot_exceptions = data.get("bot_exceptions", {})
             if isinstance(raw_bot_exceptions, dict):
@@ -4692,6 +5017,10 @@ try:
                 VOICE_API_ID_CONFIG = int(saved_voice_api_id)
             if re.fullmatch(r"[0-9a-fA-F]{32}", saved_voice_api_hash):
                 VOICE_API_HASH_CONFIG = saved_voice_api_hash
+            saved_google_ai_key = str(data.get("google_ai_api_key", "")).strip()
+            if google_ai_api_key_is_valid(saved_google_ai_key):
+                GOOGLE_AI_API_KEY_CONFIG = saved_google_ai_key
+                _register_google_ai_secret(saved_google_ai_key)
             owner_banned_users.update({int(k): v for k, v in data.get("owner_banned_users", {}).items()})
             chat_member_registry.clear()
             raw_member_registry = data.get("chat_member_registry", {})
@@ -4970,6 +5299,44 @@ try:
             await msg.delete()
         except Exception:
             pass
+
+    async def _schedule_suite_cleanup(update, context):
+        msg = update.message
+        chat = update.effective_chat
+        user = update.effective_user
+        if (
+            not msg
+            or not chat
+            or chat.type not in ("group", "supergroup")
+            or not user
+            or user.is_bot
+            or msg.new_chat_members
+            or msg.left_chat_member
+        ):
+            return
+        settings = _advanced_chat_settings(chat.id)
+        auto_enabled = bool(settings.get("auto_clean_enabled", False))
+        night_enabled = bool(settings.get("night_enabled", False))
+        if not auto_enabled and not night_enabled:
+            return
+        uid = int(user.id)
+        if uid == int(OWNER_ID) or uid in admins_list:
+            return
+        try:
+            if await _is_protection_admin(chat.id, uid, context):
+                return
+        except Exception:
+            pass
+        delay = None
+        if auto_enabled:
+            delay = max(30, int(settings.get("auto_clean_interval", 300) or 300))
+        if night_enabled and suite_extras.night_active(
+            settings.get("night_start", "22:00"),
+            settings.get("night_end", "06:00"),
+        ):
+            delay = 0 if delay is None else min(delay, 0)
+        if delay is not None:
+            asyncio.create_task(_delete_later(msg, delay))
 
     async def _apply_emergency(chat_id, actor_id, context, reason="طرد جماعي سريع"):
         if emergency_chats.get(chat_id):
@@ -6740,19 +7107,27 @@ try:
                 return False
 
         aliases = {
-            "links": {"الروابط", "الرابط", "لينكات", "اللينكات", "لينك", "الرسايل اللي فيها روابط"},
+            "links": {"الروابط", "لينكات", "اللينكات", "الرسايل اللي فيها روابط"},
+            "invite_links": {"الرابط", "رابط", "لينك", "اللينك", "رابط الدعوه", "روابط الدعوه", "دعوه"},
+            "hashtags": {"الهشتاق", "الهشتاقات", "هشتاق"},
+            "persian": {"الفارسيه", "الفارسي", "الايراني", "الإيراني"},
+            "contacts": {"الجهات", "جهات الاتصال", "المخاطبين"},
+            "inline": {"الانلاين", "الإنلاين", "الاينلاين"},
+            "long_text": {"الكلام الكثير", "الرسايل الطويله", "النصوص الطويله", "الكلام الطويل"},
+            "edits": {"التعديل", "تعديل الميديا", "تعديل الميديا بالتقييد", "تعديل الوسائط"},
+            "kickme_enabled": {"اطردني"},
             "buttons": {"الازرار", "ازرار", "الكي بورد", "الكيبورد", "الازرار الشفافه"},
             "usernames": {"المعرفات", "المعرف", "اليوزرات", "اليوزر", "المنشنات", "المنشن"},
             "stickers": {"الملصقات", "الاستيكرات", "الستيكرات", "الاستيكر"},
             "rich_message": {"الريتش ماسيج", "ريتش ماسيج", "الريتش", "ريتش", "الرسائل المدموجه", "الرسائل المدمجة", "المدموجه", "المدمجة", "الريتش ماسيج", "الرسايل المدموجه"},
             "other_bots": {"البوتات", "رسائل البوتات", "البوتات الاخري", "البوتات الأخرى", "بوتات", "رسائل البوتات الاخري", "البوتات التانيه", "بوتات تانيه"},
-            "custom_emoji": {"الايموجي المميز", "الايموجي المميزه", "الإيموجي المميز", "الإيموجي المميزة", "الايموجي", "الايموجيز", "الإيموجيز", "الايموجي", "الاموجي المميز", "الإيموجيز المميزة"},
+            "custom_emoji": {"الايموجي المميز", "الايموجي المميزه", "الإيموجي المميز", "الإيموجي المميزة", "الايموجي", "الايموجيز", "الإيموجيز", "الايموجي", "الاموجي المميز", "الإيموجيز المميزة", "الملصق المميز", "الملصقات المميزة"},
             "photos": {"الصور", "الصوره", "الصور العاديه"},
             "videos": {"الفيديو", "الفيديوهات", "الفيديوهات", "المقاطع", "الفيديوهات"},
             "porn": {"الاباحي", "الاباحيه", "الاباحيه", "الاباحيه", "العري", "المحتوي الاباحي", "المحتوى الاباحي", "الجنس"},
             "voice": {"الصوت", "الصوتيات", "التسجيلات الصوتيه", "الفويس", "الفويسات"},
             "documents": {"الملفات", "الملف", "المستندات", "المستند"},
-            "gifs": {"الجيف", "الجيفات", "الصور المتحركه", "الصور المتحركة", "الانيميشن"},
+            "gifs": {"الجيف", "الجيفات", "الصور المتحركه", "الصور المتحركة", "الانيميشن", "المتحركات"},
             "forward": {"التوجيه", "الرسائل الموجهه", "الفوروارد", "الفورورد"},
             "bad_words": {"السب", "الشتايم", "الشتم", "الكلام البذيء", "البذاءه", "الالفاظ البذيئه", "الالفاظ البذيئة"},
             "english": {"الانجليزيه", "الانجليزي", "الانجليزية", "الانجليزيه فقط"},
@@ -6760,8 +7135,8 @@ try:
             "spam": {"التكرار", "السبام", "الرسائل المتكرره", "الرسائل المتكررة"},
             "progressive_sanctions": {"العقوبات التدريجيه", "العقوبات التدريجية", "التصعيد العقابي"},
             "join_raid": {"الانضمام الجماعي", "حماية الانضمام", "حماية الانضمام الجماعي", "دخول جماعي", "هجوم الانضمام"},
-            "chat_locked": {"الشات", "المحادثه", "المحادثة", "المجموعه", "الجروب"},
-            "flash": {"التفليش", "التصفيه", "التصفية", "الطرد الجماعي"},
+            "chat_locked": {"الشات", "المحادثه", "المحادثة", "المجموعه", "الجروب", "الدردشه"},
+            "flash": {"التفليش", "الفشار", "التصفيه", "التصفية", "الطرد الجماعي"},
             "departed_ban": {"المغادرين", "حظر المغادرين", "المغادرين نهائيا", "المغادرين نهائيًا", "اللي يخرجوا", "الخارجين"},
             "join_captcha": {"الكابتشا", "كابتشا", "التحقق", "التحقق عند الدخول", "التحقق عند الدخول"},
             "new_accounts": {"الحسابات الجديده", "الحسابات الجديدة", "الحساب الجديد", "حساب جديد", "الحسابات المشبوهه"},
@@ -6846,7 +7221,7 @@ try:
             key = _fuzzy_filter_key(target)
         # في الحمايات: إيقاف/وقف الشيء يعني منعه وتشغيل الفلتر، وليس تعطيل الحماية
         enable = verb in ("قفل", "اقفل", "تفعيل", "تشغيل", "ايقاف", "وقف", "اوقف", "امنع", "منع", "حجب")
-        if target in {"الحمايه", "الحماية", "كل الحمايات", "كل الحمايه", "الفلاتر"}:
+        if target in {"الحمايه", "الحماية", "كل الحمايات", "كل الحمايه", "الفلاتر", "الكل"}:
             keys = [k for k in aliases if k not in {"chat_locked", "flash", "progressive_sanctions", "join_raid"}]
             for key_name in keys:
                 protection_settings[key_name] = enable
@@ -7113,13 +7488,8 @@ try:
             )
         return True
 
-    async def _delete_recent_messages(chat_id, amount, *, keep_id=None, context) -> int:
-        """مسح آخر رسائل الجروب.
-
-        تليجرام يمنع البوتات (Bot API و MTProto) من قراءة سجل المحادثة، لذلك
-        نعتمد على تتبع حيوي لمعرفات الرسائل الواردة، وإن نقص التتبع نلجأ
-        لتخمين المعرفات الرجعية (يعمل في السوبر جروب لأن الآيديات متتالية).
-        """
+    async def _delete_recent_messages(chat_id, amount, *, keep_id=None, context, allow_guess=False) -> int:
+        """مسح رسائل الجروب المتتبعّة فقط بدون تخمين معرفات غير معروفة."""
         amount = max(1, min(100, int(amount)))
         candidate_ids: list = []
         seen_ids = set()
@@ -7136,7 +7506,7 @@ try:
             candidate_ids.append(mid)
             if len(candidate_ids) >= amount:
                 break
-        if len(candidate_ids) < amount:
+        if allow_guess and len(candidate_ids) < amount:
             base = int(keep_id or 0)
             if base > 0:
                 for offset in range(1, amount + 8):
@@ -7157,6 +7527,1916 @@ try:
             if deleted >= amount:
                 break
         return deleted
+
+    async def _delete_recent_matching(chat_id, kind, *, keep_id=None, context, limit=50):
+        limit = max(1, min(100, int(limit or 50)))
+        candidates = []
+        for detail in reversed(list(recent_group_message_details.get(int(chat_id), ()))):
+            if keep_id is not None and int(detail.get("id", 0)) == int(keep_id):
+                continue
+            detail_kind = str(detail.get("kind", "text"))
+            matches = (
+                (kind == "link" and bool(detail.get("has_link")))
+                or (kind == "usernames" and bool(detail.get("has_username")))
+                or (kind == "media" and detail_kind != "text")
+                or (kind == "text" and bool(detail.get("edited")))
+                or (kind not in {"link", "usernames", "media", "text"} and detail_kind == kind)
+            )
+            if matches:
+                candidates.append(int(detail["id"]))
+                if len(candidates) >= limit:
+                    break
+        deleted = 0
+        for message_id in candidates:
+            try:
+                await context.bot.delete_message(int(chat_id), message_id)
+                deleted += 1
+            except Exception:
+                continue
+        return deleted, len(candidates)
+
+    async def _send_advanced_mentions(chat_id, records, header, context, actor_id):
+        if not _advanced_chat_settings(chat_id).get("mass_mentions_enabled", True):
+            await context.bot.send_message(chat_id, "أمر التاك معطل في هذه المجموعة؛ فعّله مشرف أولًا.")
+            return
+        now = time.monotonic()
+        last_use = float(mass_mention_cooldowns.get(chat_id, 0.0))
+        if now - last_use < MASS_MENTION_COOLDOWN:
+            remaining = int(MASS_MENTION_COOLDOWN - (now - last_use) + 1)
+            await context.bot.send_message(
+                chat_id,
+                f"أمر التاك متاح مرة كل دقيقة؛ انتظر {remaining} ثانية.",
+            )
+            return
+        records = [
+            (int(user_id), str(name))
+            for user_id, name in records
+            if int(user_id) not in (int(actor_id), int(context.bot.id))
+        ][:100]
+        if not records:
+            await context.bot.send_message(chat_id, "لا يوجد أعضاء معروفون للمنشن حاليًا.")
+            return
+        mass_mention_cooldowns[chat_id] = now
+        batches = [records[index:index + MASS_MENTION_BATCH_SIZE] for index in range(0, len(records), MASS_MENTION_BATCH_SIZE)]
+        mass_mention_active_chats.add(chat_id)
+        mass_mention_stop_requests.discard(chat_id)
+
+        async def _send():
+            sent = 0
+            from telegram.error import RetryAfter
+
+            try:
+                for index, batch in enumerate(batches):
+                    if chat_id in mass_mention_stop_requests:
+                        break
+                    mentions = " - ".join(
+                        f'<a href="tg://user?id={user_id}">{html.escape(name)}</a>'
+                        for user_id, name in batch
+                    )
+                    body = f"{html.escape(header)}\n{mentions}" if header else mentions
+                    try:
+                        await context.bot.send_message(chat_id, body, parse_mode="HTML")
+                        sent += 1
+                    except RetryAfter as exc:
+                        await asyncio.sleep(float(getattr(exc, "retry_after", 5)) + 1)
+                        try:
+                            await context.bot.send_message(chat_id, body, parse_mode="HTML")
+                            sent += 1
+                        except Exception as retry_exc:
+                            print(f"[ADVANCED_MENTION] retry failed: {retry_exc!r}", flush=True)
+                    except Exception as exc:
+                        print(f"[ADVANCED_MENTION] send failed: {exc!r}", flush=True)
+                    if index < len(batches) - 1:
+                        await asyncio.sleep(MASS_MENTION_DELAY)
+            finally:
+                mass_mention_active_chats.discard(chat_id)
+                mass_mention_stop_requests.discard(chat_id)
+                print(f"[ADVANCED_MENTION] chat={chat_id} messages={sent}/{len(batches)}", flush=True)
+
+        context.application.create_task(_send())
+
+    def _advanced_target_name(target):
+        return (
+            getattr(target, "full_name", None)
+            or getattr(target, "first_name", None)
+            or str(target.id)
+        )
+
+    async def _resolve_advanced_target(msg, context, target_ref):
+        if not target_ref and msg.reply_to_message and msg.reply_to_message.from_user:
+            return msg.reply_to_message.from_user
+        if not target_ref:
+            return None
+        ref = str(target_ref).strip()
+        try:
+            if ref.isdigit():
+                member = await context.bot.get_chat_member(msg.chat.id, int(ref))
+                if getattr(member, "status", None) in ("left", "kicked"):
+                    return None
+                return getattr(member, "user", None)
+            if ref.startswith("@"):
+                info = await context.bot.get_chat(ref)
+                if getattr(info, "type", None) not in (None, "private"):
+                    return None
+                member = await context.bot.get_chat_member(msg.chat.id, info.id)
+                if getattr(member, "status", None) in ("left", "kicked"):
+                    return None
+                return getattr(member, "user", None) or info
+        except Exception:
+            return None
+        return None
+
+    async def handle_advanced_suite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+        msg = update.message
+        chat = update.effective_chat
+        user = update.effective_user
+        if not msg or not chat or not user or user.is_bot:
+            return False
+        raw = (msg.text or "").strip()
+        if not raw:
+            return False
+        is_group = chat.type in ("group", "supergroup")
+        is_private = chat.type == "private"
+        if not (is_group or is_private):
+            return False
+        uid = user.id
+        if is_group and active_settings_chat != chat.id:
+            activate_chat_settings(chat.id)
+        command = advanced.normalize_command(raw).lstrip("/")
+        is_owner = uid == OWNER_ID
+        _admin_state = {"value": None}
+
+        async def _is_admin():
+            if _admin_state["value"] is None:
+                _admin_state["value"] = (
+                    is_owner
+                    or uid in admins_list
+                    or (is_group and await _is_protection_admin(chat.id, uid, context))
+                )
+            return _admin_state["value"]
+
+        async def _require_admin():
+            if await _is_admin():
+                return True
+            await msg.reply_text("هذا الأمر متاح للمشرفين والمالك فقط.")
+            return False
+
+        profile_action = advanced.parse_profile_command(raw)
+        id_setting_commands = {
+            "تفعيل الايدي": ("id_enabled", True),
+            "تعطيل الايدي": ("id_enabled", False),
+            "تفعيل الايدي بالصوره": ("id_photo", True),
+            "تفعيل الايدي بالصورة": ("id_photo", True),
+            "تعطيل الايدي بالصوره": ("id_photo", False),
+            "تعطيل الايدي بالصورة": ("id_photo", False),
+        }
+        immutable_id_commands = {"تغيير الايدي", "تعين الايدي", "مسح الايدي"}
+        if is_private:
+            if not profile_action and command not in id_setting_commands and command not in immutable_id_commands and command != "اطردني":
+                return False
+            if uid != OWNER_ID and uid not in admins_list and not await is_user_subscribed(context, uid):
+                return False
+
+        async def _handle_profile(action):
+            settings = _advanced_chat_settings(chat.id)
+            rank = advanced.get_rank(custom_ranks, chat.id, uid) if is_group else "عضو"
+            if action == "id":
+                if not settings.get("id_enabled", True):
+                    await msg.reply_text("أمر الايدي معطل في هذه المحادثة.")
+                    return
+                if settings.get("id_photo"):
+                    try:
+                        photos = await context.bot.get_user_profile_photos(uid, limit=1)
+                        if photos.photos:
+                            await msg.reply_photo(
+                                photos.photos[0][-1].file_id,
+                                caption=f"✦ اييدي ✦\nID: {uid}" + (f"\n@{user.username}" if user.username else ""),
+                            )
+                            return
+                    except Exception:
+                        pass
+                await msg.reply_text(
+                    f"✦ اييدي ✦\nID: {uid}" + (f"\nاليوزر: @{user.username}" if user.username else "\nاليوزر: غير مضاف")
+                )
+                return
+            if action == "name":
+                await msg.reply_text(f"اسمك: {user.full_name or user.first_name or 'مستخدم'}")
+                return
+            if action == "register":
+                if uid not in users_list:
+                    users_list.append(uid)
+                user_join_dates.setdefault(str(uid), datetime.now().strftime("%Y-%m-%d"))
+                save_data()
+                await msg.reply_text("تم تسجيل حسابك في البوت ✅")
+                return
+            if action == "demote":
+                if not is_group:
+                    await msg.reply_text("أمر نزلني متاح داخل الجروبات فقط.")
+                    return
+                if await _is_admin():
+                    await msg.reply_text("أنت مشرف تيليجرام؛ لا يمكن تنزيل صلاحياتك عبر هذا الأمر.")
+                    return
+                if advanced.clear_rank(custom_ranks, chat.id, uid):
+                    save_data()
+                    await msg.reply_text("تم مسح رتبك المخصصة؛ صلاحيات تيليجرام لم تتغير.")
+                else:
+                    await msg.reply_text("لا توجد رتبة مخصصة لك لمسحها.")
+                return
+            if action == "inviter":
+                record = user_inviters.get(str(uid))
+                if not record:
+                    await msg.reply_text("لا نعرف من قام بإضافتك حتى الآن.")
+                    return
+                await msg.reply_text(
+                    f"ضافك: {record.get('name', 'مستخدم')} (ID: {record.get('by')})\nالجروب: {record.get('chat_id')}"
+                )
+                return
+            stats = advanced.user_message_count(
+                trend_stats,
+                uid,
+                chat.id if is_group else None,
+            )
+            if action == "rank":
+                await msg.reply_text(f"رتبتي في هذه المحادثة: {rank}")
+                return
+            if action == "stats":
+                await msg.reply_text(f"✦ احصائياتي ✦\nرسائلي المسجلة: {stats}\nرتبتي: {rank}")
+                return
+            joined = user_join_dates.get(str(uid))
+            await msg.reply_text(advanced.build_profile_text(user, rank, stats=stats, joined=joined))
+
+        if is_group and command in {
+            "اوامر متقدمة", "القائمة المتقدمة", "القايمة المتقدمة", "القايمه المتقدمة",
+            "اوامر الرتب", "الرتب",
+        }:
+            await msg.reply_text(advanced.advanced_help_text())
+            return True
+
+        if is_group and command in {"تفعيل السوبر", "تعطيل السوبر", "تفعيل وضع السوبر", "تعطيل وضع السوبر"}:
+            if not is_owner:
+                await msg.reply_text("تفعيل أو تعطيل وضع السوبر للمالك فقط.")
+                return True
+            enable = command.startswith("تفعيل")
+            _advanced_chat_settings(chat.id)["super_enabled"] = enable
+            save_data()
+            await msg.reply_text(f"وضع السوبر {'مفعّل' if enable else 'معطّل'} في هذه المجموعة ✅")
+            return True
+        if is_group and command == "اعدادات السوبر":
+            if not await _require_admin():
+                return True
+            settings = _advanced_chat_settings(chat.id)
+            await msg.reply_text(
+                f"✦ اعدادات السوبر ✦\nوضع السوبر: {'مفعّل' if settings.get('super_enabled') else 'معطّل'}\n"
+                f"رفع مميز تلقائي: {'مفعّل' if settings.get('auto_vip') else 'معطّل'}\n"
+                "فحص @username متاح للمالك والمشرفين، وللرتب العالية عند تفعيل السوبر."
+            )
+            return True
+
+        rank_list_commands = {advanced.normalize_text(group): group for group in advanced.RANK_GROUPS}
+        if is_group and command in rank_list_commands:
+            if not await _require_admin():
+                return True
+            group = rank_list_commands[command]
+            await msg.reply_text(advanced.format_rank_list(group, advanced.ranks_by_group(custom_ranks, chat.id, group)))
+            return True
+        if is_group and command == "اشراف":
+            if not await _require_admin():
+                return True
+            try:
+                admins = await context.bot.get_chat_administrators(chat.id)
+            except Exception:
+                admins = []
+            lines = ["✦ اشراف المجموعة ✦"]
+            for admin in admins:
+                admin_user = getattr(admin, "user", None)
+                if not admin_user:
+                    continue
+                lines.append(
+                    f"⌯ {admin_user.full_name or admin_user.first_name or admin_user.id} ↢ {admin_user.id} "
+                    f"({advanced.get_rank(custom_ranks, chat.id, admin_user.id)})"
+                )
+            if len(lines) == 1:
+                lines.append("لا توجد بيانات متاحة.")
+            await msg.reply_text("\n".join(lines))
+            return True
+
+        if is_group:
+            clear_match = re.fullmatch(r"مسح\s+(.+)", command)
+            if clear_match:
+                rest = clear_match.group(1).strip()
+                canonical_group = advanced.normalize_rank_group(rest)
+                is_rank_group = advanced.normalize_text(rest) in rank_list_commands
+                is_rank = advanced.normalize_rank(rest) is not None
+                if (is_rank_group or is_rank) and rest not in {"مشرف", "ادمن"}:
+                    if not await _require_admin():
+                        return True
+                    if not is_owner and any(advanced.rank_level(rank) >= 6 for rank in advanced.RANK_GROUPS.get(canonical_group, {canonical_group})):
+                        await msg.reply_text("مسح الرتب العليا للمالك فقط.")
+                        return True
+                    count = advanced.clear_rank_group(custom_ranks, chat.id, canonical_group)
+                    save_data()
+                    await msg.reply_text(f"تم مسح {count} رتبة مخصصة.")
+                    return True
+
+            parsed_rank = advanced.parse_rank_command(raw)
+            legacy_rank_commands = {
+                "رفع مشرف", "رفع ادمن", "ترقية مشرف", "ترقية ادمن", "مشرف", "ادمن",
+                "رفع مشرفين", "رفع ادمنين", "تنزيل مشرف", "ازالة مشرف", "مسح مشرف", "رفع وسيط",
+            }
+            if parsed_rank and command not in legacy_rank_commands:
+                action, rank, target_ref = parsed_rank
+                if rank and action in ("رفع", "ارفع", "تنزيل", "انزل"):
+                    if not await _require_admin():
+                        return True
+                    if not is_owner and advanced.rank_level(rank) >= 6:
+                        await msg.reply_text("تعيين الرتب العليا للمالك فقط.")
+                        return True
+                    target = await _resolve_advanced_target(msg, context, target_ref)
+                    if not target:
+                        await msg.reply_text(
+                            f"اكتب الرتبة وبعدها المعرف، أو رد على رسالة العضو. الأمثلة: رفع {rank} بالرد / رفع {rank} 123456"
+                        )
+                        return True
+                    if target.id in (OWNER_ID, context.bot.id):
+                        await msg.reply_text("لا يمكن تعيين رتبة للمالك أو البوت.")
+                        return True
+                    if action in ("رفع", "ارفع"):
+                        previous = advanced.set_rank(custom_ranks, chat.id, target.id, rank)
+                        save_data()
+                        await msg.reply_text(f"تم تعيين رتبة {_advanced_target_name(target)} من {previous} إلى {rank} ✅")
+                    else:
+                        current = advanced.get_rank(custom_ranks, chat.id, target.id)
+                        if current == "عضو":
+                            await msg.reply_text("لا توجد رتبة مخصصة لهذا العضو.")
+                        elif current != rank:
+                            await msg.reply_text(f"رتبته الحالية {current} وليس {rank}؛ لم يتم التغيير.")
+                        else:
+                            advanced.clear_rank(custom_ranks, chat.id, target.id)
+                            save_data()
+                            await msg.reply_text(f"تم تنزيل رتبة {_advanced_target_name(target)} ✅")
+                    return True
+
+            if command in {"تفعيل رفع مميز تلقائي", "تعطيل رفع مميز تلقائي"}:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["auto_vip"] = command.startswith("تفعيل")
+                save_data()
+                await msg.reply_text("تم تحديث إعداد رفع مميز تلقائي ✅")
+                return True
+            if command == "ارفعني":
+                settings = _advanced_chat_settings(chat.id)
+                if not settings.get("auto_vip"):
+                    await msg.reply_text("رفع مميز تلقائي معطل؛ فعّله مشرف أولًا.")
+                    return True
+                if advanced.rank_level(advanced.get_rank(custom_ranks, chat.id, uid)) >= 1:
+                    await msg.reply_text("لديك رتبة مميزة أو أعلى بالفعل.")
+                    return True
+                advanced.set_rank(custom_ranks, chat.id, uid, "مميز")
+                save_data()
+                await msg.reply_text("تمت ترقيتك إلى مميز ✅ (رتبة بوت فقط، ليست مشرف تيليجرام).")
+                return True
+            if command == "نزلني":
+                if await _is_admin():
+                    await msg.reply_text("أنت مشرف تيليجرام؛ لا يمكن تنزيل صلاحياتك عبر هذا الأمر.")
+                    return True
+                if advanced.clear_rank(custom_ranks, chat.id, uid):
+                    save_data()
+                    await msg.reply_text("تم مسح رتبك المخصصة.")
+                else:
+                    await msg.reply_text("لا توجد رتبة مخصصة لك.")
+                return True
+
+            add_tag_match = re.fullmatch(r"(?:اضف|أضف)\s+تاك\s+([\s\S]+)", raw, flags=re.IGNORECASE)
+            del_tag_match = re.fullmatch(r"(?:حذف|مسح|شيل|احذف|امسح)\s+تاك\s+([\s\S]+)", raw, flags=re.IGNORECASE)
+            if add_tag_match or del_tag_match:
+                if not await _require_admin():
+                    return True
+                if add_tag_match:
+                    result = advanced.add_tag(saved_tags, chat.id, add_tag_match.group(1), uid)
+                    save_data()
+                    if result == "added":
+                        await msg.reply_text("تم حفظ التاك ✅")
+                    elif result == "exists":
+                        await msg.reply_text("هذا التاك موجود بالفعل.")
+                    else:
+                        await msg.reply_text("نص التاك غير صالح.")
+                else:
+                    deleted = advanced.delete_tag(saved_tags, chat.id, del_tag_match.group(1))
+                    save_data()
+                    await msg.reply_text("تم مسح التاك ✅" if deleted else "التاك غير موجود.")
+                return True
+            if command in {"التاكات المضافه", "التاكات المضافة", "تاكاتي"}:
+                if not await _require_admin():
+                    return True
+                entries = advanced.list_tags(saved_tags, chat.id)
+                if not entries:
+                    await msg.reply_text("لا توجد تاكات مضافة في هذه المجموعة.")
+                else:
+                    lines = ["✦ التاكات المضافة ✦"]
+                    lines.extend(f"⌯ {item['text']} ↢ بواسطة {item.get('by')}" for item in entries)
+                    await msg.reply_text("\n".join(lines))
+                return True
+            if command in {"مسح التاكات المضافه", "مسح التاكات المضافة"}:
+                if not await _require_admin():
+                    return True
+                cleared = advanced.clear_tags(saved_tags, chat.id)
+                save_data()
+                await msg.reply_text("تم مسح كل التاكات." if cleared else "لا توجد تاكات لمسحها.")
+                return True
+
+            admin_tag_match = re.fullmatch(r"تاك\s+للمشرفين(?:\s+([\s\S]+))?", raw, flags=re.IGNORECASE)
+            if admin_tag_match:
+                if not await _require_admin():
+                    return True
+                try:
+                    admins = await context.bot.get_chat_administrators(chat.id)
+                except Exception:
+                    admins = []
+                records = []
+                for admin in admins:
+                    admin_user = getattr(admin, "user", None)
+                    if admin_user and not admin_user.is_bot:
+                        records.append((admin_user.id, admin_user.full_name or admin_user.first_name or str(admin_user.id)))
+                await _send_advanced_mentions(chat.id, records, admin_tag_match.group(1) or "", context, uid)
+                return True
+            limited_tag_match = re.fullmatch(r"تاك\s*\+\s*(\d{1,3})", raw)
+            if limited_tag_match:
+                if not await _require_admin():
+                    return True
+                limit = int(limited_tag_match.group(1))
+                if limit < 1:
+                    await msg.reply_text("اكتب عددًا أكبر من صفر.")
+                    return True
+                registry = chat_member_registry.get(chat.id, {}) or {}
+                records = [
+                    (int(user_id), str(record.get("name") or user_id))
+                    for user_id, record in registry.items()
+                    if not record.get("is_bot")
+                ]
+                records.sort(key=lambda item: float(registry[item[0]].get("last_seen", 0)), reverse=True)
+                await _send_advanced_mentions(chat.id, records[:limit], "", context, uid)
+                return True
+            all_tag_match = re.fullmatch(r"تاك\s+للكل(?:\s+([\s\S]+))?", raw, flags=re.IGNORECASE)
+            if all_tag_match:
+                if not await _require_admin():
+                    return True
+                override_text = "تاك" + (f" {all_tag_match.group(1)}" if all_tag_match.group(1) else "")
+                return await handle_mass_mention(update, context, text_override=override_text)
+            mention_match = re.fullmatch(r"تاك(?:\s+([\s\S]+))?", raw, flags=re.IGNORECASE)
+            if mention_match:
+                header = (mention_match.group(1) or "").strip()
+                if header:
+                    item = advanced.find_tag(saved_tags, chat.id, header)
+                    if item:
+                        await msg.reply_text(item["text"])
+                        return True
+                return False
+
+            if command in {
+                "تفعيل all", "تعطيل all", "تفعيل التاك", "تعطيل التاك",
+                "تفعيل اضف تاك", "تعطيل اضف تاك",
+            }:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["mass_mentions_enabled"] = command.startswith("تفعيل")
+                save_data()
+                await msg.reply_text("تم تحديث إعداد التاك ✅")
+                return True
+
+            if command in {"ترند", "ترند اليوم"}:
+                day = datetime.now(timezone.utc).date().isoformat()
+                await msg.reply_text(advanced.format_trend(
+                    "ترند اليوم",
+                    advanced.trend_leaderboard(trend_stats, chat.id, day=day),
+                    advanced.trend_totals(trend_stats, chat.id, day=day),
+                ))
+                return True
+            if command == "التفاعل":
+                day = datetime.now(timezone.utc).date().isoformat()
+                totals = advanced.trend_totals(trend_stats, chat.id, day=day)
+                await msg.reply_text(f"✦ التفاعل ✦\nرسائل اليوم: {totals['messages']}\nالأعضاء النشطون: {totals['members']}")
+                return True
+            if command == "تصفير الترند":
+                if not await _require_admin():
+                    return True
+                advanced.reset_trend(trend_stats, chat.id)
+                save_data()
+                await msg.reply_text("تم تصفير ترند هذه المجموعة.")
+                return True
+            if command in {"تفعيل ترند", "تعطيل ترند"}:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["trend_enabled"] = command.startswith("تفعيل")
+                save_data()
+                await msg.reply_text("تم تحديث إعداد الترند ✅")
+                return True
+            if command == "اعدادات الترند":
+                settings = _advanced_chat_settings(chat.id)
+                await msg.reply_text(
+                    f"✦ اعدادات الترند ✦\nتسجيل الترند: {'مفعّل' if settings.get('trend_enabled', True) else 'معطّل'}\n"
+                    f"التاك: {'مفعّل' if settings.get('mass_mentions_enabled', True) else 'معطّل'}"
+                )
+                return True
+
+        if command in id_setting_commands or command == "اعدادات الايدي" or command in immutable_id_commands:
+            if is_group and not await _require_admin():
+                return True
+            settings = _advanced_chat_settings(chat.id)
+            if command == "اعدادات الايدي":
+                await msg.reply_text(
+                    f"✦ اعدادات الايدي ✦\nإظهار الايدي: {'مفعّل' if settings.get('id_enabled', True) else 'معطّل'}\n"
+                    f"الايدي بالصوره: {'مفعّل' if settings.get('id_photo') else 'معطّل'}\n"
+                    "معرف تيليجرام الحقيقي ثابت ولا يمكن تغييره."
+                )
+                return True
+            if command in immutable_id_commands:
+                await msg.reply_text("معرف تيليجرام الحقيقي ثابت ولا يمكن تغييره أو مسحه؛ استخدم ايدي لعرضه.")
+                return True
+            field, value = id_setting_commands[command]
+            settings[field] = value
+            if field == "id_photo" and value:
+                settings["id_enabled"] = True
+            save_data()
+            await msg.reply_text("تم حفظ إعداد الايدي ✅")
+            return True
+
+        if is_private and command == "اطردني":
+            await msg.reply_text("أمر اطردني متاح داخل الجروبات فقط.")
+            return True
+        if profile_action:
+            await _handle_profile(profile_action)
+            return True
+        return False
+
+    async def _download_google_ai_input_image(msg, context):
+        replied = msg.reply_to_message
+        if not replied or not replied.photo:
+            return None
+        photo = replied.photo[-1]
+        telegram_file = await context.bot.get_file(photo.file_id)
+        if hasattr(telegram_file, "download_as_bytearray"):
+            data = await telegram_file.download_as_bytearray()
+            return bytes(data), "image/jpeg"
+        import os
+        import tempfile
+        handle, path = tempfile.mkstemp(suffix=".jpg")
+        os.close(handle)
+        try:
+            await telegram_file.download_to_drive(custom_path=path)
+            with open(path, "rb") as image_file:
+                return image_file.read(), "image/jpeg"
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    async def handle_google_ai_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+        msg = update.message
+        if not msg:
+            return False
+        raw = (msg.text or "").strip()
+        if not raw:
+            return False
+        image_match = re.fullmatch(
+            r"(?:صوره/فلم|صوره|صورة|ارسم|ممز)(?:\s+([\s\S]+))?",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        remix_match = re.fullmatch(r"ريمكس(?:\s+([\s\S]+))?", raw, flags=re.IGNORECASE)
+        if not image_match and not remix_match:
+            return False
+        is_remix = remix_match is not None
+        prompt = ((remix_match if is_remix else image_match).group(1) or "").strip()
+        input_image = None
+        if is_remix:
+            if not msg.reply_to_message or not msg.reply_to_message.photo:
+                await msg.reply_text("رد على صورة وأكتب التعديل بعد ريمكس، مثال: ريمكس اجعل الخلفية زرقاء.")
+                return True
+            if not prompt:
+                prompt = "عدّل هذه الصورة مع الحفاظ على الموضوع والأسلوب."
+            try:
+                input_image = await _download_google_ai_input_image(msg, context)
+            except Exception as download_exc:
+                print(f"[GOOGLE_AI] input download failed: {type(download_exc).__name__}", flush=True)
+                await msg.reply_text("تعذر تحميل الصورة المودع بها؛ حاول مرة أخرى.")
+                return True
+            if input_image and len(input_image[0]) > 15 * 1024 * 1024:
+                await msg.reply_text("حجم الصورة كبير؛ الحد الأقصى 15 ميجابايت.")
+                return True
+        else:
+            if not prompt:
+                await msg.reply_text("اكتب وصف الصورة بعد الأمر، مثال: صوره/فلم مدينة ليلية.")
+                return True
+            if raw.startswith("ممز"):
+                prompt = f"Create a funny meme with readable Arabic text: {prompt}"
+            elif raw.startswith("صوره/فلم"):
+                prompt = f"Create a cinematic film still: {prompt}"
+
+        api_key, model = get_google_ai_credentials()
+        if not api_key:
+            await msg.reply_text("أضف مفتاح Google AI أولًا من /m ثم إعداد Google AI.")
+            return True
+        if not google_ai_api_key_is_valid(api_key):
+            await msg.reply_text("مفتاح Google AI غير صالح؛ حدّثه من لوحة المالك.")
+            return True
+        user_id = update.effective_user.id
+        now = time.monotonic()
+        last_generation = float(google_ai_generation_last.get(user_id, 0.0))
+        if now - last_generation < 30:
+            remaining = max(1, int(30 - (now - last_generation) + 1))
+            await msg.reply_text(f"توليد الصور متاح مرة كل 30 ثانية؛ انتظر {remaining} ثانية.")
+            return True
+        google_ai_generation_last[user_id] = now
+        status = await msg.reply_text("جاري توليد الصورة عبر Google AI...")
+        try:
+            images = await asyncio.to_thread(
+                google_images.generate_image,
+                api_key,
+                prompt,
+                model=model,
+                input_image=input_image,
+                timeout=90,
+            )
+            import io
+            image = images[0]
+            photo = io.BytesIO(image["data"])
+            photo.name = f"google-ai.{google_images.image_extension(image['mime_type'])}"
+            await context.bot.send_photo(
+                chat_id=msg.chat.id,
+                photo=photo,
+                caption="✦ تم توليد الصورة عبر Google AI ✦",
+                reply_to_message_id=msg.message_id,
+            )
+            try:
+                await status.delete()
+            except Exception:
+                await status.edit_text("تم إرسال الصورة ✅")
+        except google_images.GoogleAIError as exc:
+            await status.edit_text(f"تعذر توليد الصورة: {exc}")
+        except Exception as generation_exc:
+            print(f"[GOOGLE_AI] generation failed: {type(generation_exc).__name__}", flush=True)
+            await status.edit_text("تعذر توليد الصورة الآن؛ حاول بعد قليل.")
+        return True
+
+    async def handle_suite_extras(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+        global owner_display_name
+        msg = update.message
+        chat = update.effective_chat
+        user = update.effective_user
+        if not msg or not chat or not user or user.is_bot:
+            return False
+        raw = (msg.text or "").strip()
+        if not raw:
+            return False
+        is_group = chat.type in ("group", "supergroup")
+        is_private = chat.type == "private"
+        if not (is_group or is_private):
+            return False
+        uid = user.id
+        if is_group and active_settings_chat != chat.id:
+            activate_chat_settings(chat.id)
+        command = advanced.normalize_command(raw).lstrip("/")
+        is_owner = uid == OWNER_ID
+        admin_state = {"value": None}
+
+        async def _is_admin():
+            if admin_state["value"] is None:
+                admin_state["value"] = (
+                    is_owner
+                    or uid in admins_list
+                    or (is_group and await _is_protection_admin(chat.id, uid, context))
+                )
+            return admin_state["value"]
+
+        async def _require_admin():
+            if await _is_admin():
+                return True
+            await msg.reply_text("هذا الأمر متاح للمشرفين والمالك فقط.")
+            return False
+
+        if is_private:
+            private_commands = {
+                "المالك", "اعدادات المالك", "كليشة المالك", "كليشه المالك",
+                "تعيين المالك", "حذف المالك البديل",
+                "اوامر التسليه", "اوامر التسلية",
+                "اوامر السورس", "قائمة الاوامر", "قايمة الاوامر", "قايمه الاوامر", "اوامر البوت",
+            }
+            creation_command = re.match(r"(?:شعر|راب|غنيلي)\s+", command)
+            media_command = re.match(r"(?:صوره/فلم|صوره|صورة|ارسم|ريمكس|متحركه|ميمز|فيديو)(?:\s+|$)", command)
+            owner_cliche_command = re.match(
+                r"(?:تغيير|تعيين)\s+(?:كليشة|كليشه)\s+المالك(?:\s+|$)", command
+            )
+            if (
+                command not in private_commands
+                and not creation_command
+                and not media_command
+                and not owner_cliche_command
+            ):
+                return False
+            if uid != OWNER_ID and uid not in admins_list and not await is_user_subscribed(context, uid):
+                return False
+
+        if command in {
+            "اوامر السورس", "قائمة الاوامر", "قايمة الاوامر", "قايمه الاوامر",
+            "اوامر البوت", "قائمه الاوامر",
+        }:
+            await msg.reply_text(suite_extras.suite_help_text())
+            return True
+        if command in {"اوامر الصيانة", "اوامر التنظيف"}:
+            await msg.reply_text(suite_extras.maintenance_help_text())
+            return True
+        if command in {"اوامر التسليه", "اوامر التسلية"}:
+            await msg.reply_text(suite_extras.entertainment_help_text())
+            return True
+        if command in {"المالك", "اعدادات المالك"}:
+            if not await _require_admin():
+                return True
+            await msg.reply_text(
+                f"✦ اعدادات المالك ✦\nID: {OWNER_ID}\nالكليشة: {owner_display_name}\n"
+                "نقل المالك أو حذف البديل لا يُنفذ عبر أمر جروب؛ "
+                "يُضبط المالك بأمان من متغير بيئة التشغيل."
+            )
+            return True
+        owner_cliche_match = re.fullmatch(
+            r"(?:تغيير|تعيين)\s+(?:كليشة|كليشه)\s+المالك(?:\s+([\s\S]+))?",
+            raw.lstrip("/"),
+        )
+        if owner_cliche_match:
+            if not is_owner:
+                await msg.reply_text("تغيير كليشة المالك متاح للمالك فقط.")
+                return True
+            payload = owner_cliche_match.group(1)
+            if not payload:
+                await msg.reply_text("الصيغة: تغيير كليشة المالك <نص العرض>")
+                return True
+            display_name = suite_extras.normalize_owner_display_name(payload)
+            if not display_name:
+                await msg.reply_text("كليشة المالك يجب أن تكون من 1 إلى 60 حرفًا.")
+                return True
+            owner_display_name = display_name
+            save_data()
+            await msg.reply_text("تم حفظ كليشة المالك للعروض فقط ✅")
+            return True
+        if command in {"كليشة المالك", "كليشه المالك"}:
+            if not is_owner:
+                await msg.reply_text("عرض كليشة المالك متاح للمالك فقط.")
+                return True
+            await msg.reply_text(
+                f"✦ كليشة المالك ✦\n{owner_display_name}\n"
+                "هذا اسم عرض فقط ولا يغير الملكية أو معرف تيليجرام."
+            )
+            return True
+        if command in {"تعيين المالك", "حذف المالك البديل"}:
+            await msg.reply_text(
+                "إعداد المالك محمي ولا يمكن تغييره عبر أمر جروب. "
+                "استخدم متغير TELEGRAM_OWNER_ID عند التشغيل."
+            )
+            return True
+
+        if is_group:
+            if command in {"القوانين", "قوانين الجروب", "قوانين المجموعه", "منشور القوانين"}:
+                await msg.reply_text(
+                    "✦ قوانين الجروب ✦\n"
+                    + suite_extras.format_rules(welcome_data.get("rules", []))
+                )
+                return True
+
+            rules_set_match = re.fullmatch(
+                r"(?:وضع|تعيين|تغيير)\s+(?:قوانين|القوانين)(?:\s+([\s\S]+))?",
+                raw.lstrip("/"),
+            )
+            if rules_set_match:
+                if not await _require_admin():
+                    return True
+                payload = rules_set_match.group(1)
+                replied = msg.reply_to_message
+                if not payload and replied:
+                    payload = replied.text or replied.caption or ""
+                rules = suite_extras.parse_rules_payload(payload or "")
+                if rules is None:
+                    await msg.reply_text(
+                        "الصيغة: وضع قوانين <سطر|سطر> أو رد على رسالة تحتوي القوانين. "
+                        "الحد 20 قانونًا و300 حرف لكل قانون."
+                    )
+                    return True
+                welcome_data["rules"] = rules
+                save_data()
+                await msg.reply_text(f"تم حفظ {len(rules)} قانونًا في الجروب ✅")
+                return True
+            if command in {"مسح القوانين", "حذف القوانين", "مسح قوانين الجروب"}:
+                if not await _require_admin():
+                    return True
+                welcome_data["rules"] = []
+                save_data()
+                await msg.reply_text("تم مسح قوانين الجروب.")
+                return True
+
+            youtube_commands = {
+                "تفعيل اليوتيوب": True,
+                "تفعيل يوتيوب": True,
+                "تشغيل اليوتيوب": True,
+                "تعطيل اليوتيوب": False,
+                "تعطيل يوتيوب": False,
+                "ايقاف اليوتيوب": False,
+                "إيقاف اليوتيوب": False,
+            }
+            if command in youtube_commands:
+                if not await _require_admin():
+                    return True
+                enabled = youtube_commands[command]
+                _advanced_chat_settings(chat.id)["youtube_enabled"] = enabled
+                save_data()
+                await msg.reply_text(
+                    f"أوامر YouTube {'مفعّلة' if enabled else 'معطّلة'} في هذه المجموعة ✅"
+                )
+                return True
+            if command in {"اعدادات الميوزك", "اعدادات الموسيقى", "اعدادات الصوت"}:
+                if not await _require_admin():
+                    return True
+                api_id, api_hash = get_voice_api_credentials()
+                await msg.reply_text(
+                    suite_extras.format_music_settings(
+                        _advanced_chat_settings(chat.id).get("youtube_enabled", True),
+                        bool(getattr(voice_player, "started", False)),
+                        len(assistant_accounts or {}),
+                        bool(api_id and api_hash),
+                    )
+                )
+                return True
+            if command in {
+                "الاشتراك", "قنوات الاشتراك", "قنوات الاشتراك الاجباري",
+                "قنوات الاشتراك الإجباري", "اشتراك اجباري",
+            }:
+                if not await _require_admin():
+                    return True
+                await msg.reply_text(
+                    suite_extras.format_required_channels(_chat_required_channels(chat.id))
+                )
+                return True
+
+            if command in {
+                "انشاء رابط", "إنشاء رابط", "انشاء رابط الجروب", "إنشاء رابط الجروب",
+            }:
+                if not await _require_admin():
+                    return True
+                try:
+                    invite = await context.bot.create_chat_invite_link(
+                        chat.id, name="SoUrce NaVa"
+                    )
+                    invite_link = getattr(invite, "invite_link", "")
+                    if not invite_link and isinstance(invite, dict):
+                        invite_link = invite.get("invite_link", "")
+                except Exception as exc:
+                    print(
+                        f"[GROUP_LINK] create failed chat={chat.id}: {type(exc).__name__}",
+                        flush=True,
+                    )
+                    await msg.reply_text(
+                        "تعذر إنشاء رابط دعوة. تأكد أن البوت مشرف ولديه صلاحية دعوة الأعضاء."
+                    )
+                    return True
+                link = suite_extras.normalize_group_link(invite_link)
+                if not link:
+                    await msg.reply_text("تعذر إنشاء رابط صالح من تيليجرام.")
+                    return True
+                settings = _advanced_chat_settings(chat.id)
+                settings["group_link"] = link
+                settings["group_link_enabled"] = True
+                save_data()
+                await msg.reply_text(f"تم إنشاء رابط الجروب وتفعليه ✅\n{link}")
+                return True
+
+            group_link_set_match = re.fullmatch(
+                r"(?:وضع|تعيين|تغيير)\s+(?:رابط|الرابط)(?:\s+الجروب)?(?:\s+([\s\S]+))?",
+                raw.lstrip("/"),
+            )
+            if group_link_set_match:
+                if not await _require_admin():
+                    return True
+                payload = group_link_set_match.group(1)
+                replied = msg.reply_to_message
+                if not payload and replied:
+                    payload = replied.text or replied.caption or ""
+                link = suite_extras.normalize_group_link(payload or "")
+                if not link:
+                    await msg.reply_text(
+                        "الصيغة: وضع رابط الجروب <رابط> أو @username، أو رد على رسالة تحتوي الرابط."
+                    )
+                    return True
+                _advanced_chat_settings(chat.id)["group_link"] = link
+                save_data()
+                await msg.reply_text(
+                    "تم حفظ رابط الجروب. استخدم تفعيل رابط الجروب لإظهاره."
+                )
+                return True
+            if command in {
+                "تفعيل رابط الجروب", "تعطيل رابط الجروب",
+                "تفعيل رابط المجموعه", "تعطيل رابط المجموعه",
+            }:
+                if not await _require_admin():
+                    return True
+                settings = _advanced_chat_settings(chat.id)
+                enabled = command.startswith("تفعيل")
+                if enabled and not settings.get("group_link"):
+                    await msg.reply_text("أضف رابط الجروب أولًا بأمر وضع رابط الجروب.")
+                    return True
+                settings["group_link_enabled"] = enabled
+                save_data()
+                await msg.reply_text(
+                    f"رابط الجروب {'مفعّل' if enabled else 'معطّل'} ✅"
+                )
+                return True
+            if command in {"مسح رابط الجروب", "حذف رابط الجروب", "مسح رابط المجموعه"}:
+                if not await _require_admin():
+                    return True
+                settings = _advanced_chat_settings(chat.id)
+                settings["group_link"] = ""
+                settings["group_link_enabled"] = False
+                save_data()
+                await msg.reply_text("تم مسح رابط الجروب وإيقافه.")
+                return True
+            if command in {"الرابط", "رابط الجروب", "رابط المجموعه"}:
+                if not await _require_admin():
+                    return True
+                settings = _advanced_chat_settings(chat.id)
+                link = settings.get("group_link", "")
+                if not link:
+                    await msg.reply_text("لا يوجد رابط جروب محفوظ في هذه المجموعة.")
+                else:
+                    await msg.reply_text(
+                        f"✦ رابط الجروب ✦\nالحالة: {'مفعّل' if settings.get('group_link_enabled') else 'معطّل'}\n{link}"
+                    )
+                return True
+
+            points_command = suite_extras.parse_points_command(raw.lstrip("/"))
+            if points_command:
+                if not await _require_admin():
+                    return True
+                action, target_ref, amount = points_command
+                target = await _resolve_advanced_target(msg, context, target_ref)
+                if target is None or getattr(target, "is_bot", False):
+                    await msg.reply_text("اكتب عضوًا صالحًا أو رد على رسالة العضو.")
+                    return True
+                target_id = int(target.id)
+                current = _mo_balance(target_id)
+                if action == "حذف" and amount > current:
+                    await msg.reply_text(
+                        f"الرصيد غير كافٍ: الحالي {_fmt_mo_num(current)} Mo Coin."
+                    )
+                    return True
+                new_balance = _mo_add(target_id, amount if action == "اضف" else -amount)
+                save_data()
+                await msg.reply_text(
+                    f"تم {'إضافة' if action == 'اضف' else 'حذف'} {amount} Mo Coin للعضو {target.id}.\n"
+                    f"الرصيد الجديد: {new_balance} Mo Coin."
+                )
+                return True
+
+            if command in {"ترتيب الاوامر", "ترتيب الاوامر المضافه"}:
+                if not await _require_admin():
+                    return True
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if not bucket:
+                    await msg.reply_text("لا توجد أوامر مضافة في هذا الجروب.")
+                    return True
+                suite_extras.sort_commands(bucket)
+                group_custom_commands[str(chat.id)] = bucket
+                save_data()
+                lines = ["✦ ترتيب الأوامر المضافة ✦"]
+                lines.extend(
+                    f"{index}. /{name}"
+                    for index, name in enumerate(bucket.keys(), start=1)
+                )
+                await msg.reply_text("\n".join(lines))
+                return True
+            move_command_match = re.fullmatch(
+                r"تحريك\s+امر\s+(.+?)\s+(\d{1,3})", raw.lstrip("/")
+            )
+            if move_command_match:
+                if not await _require_admin():
+                    return True
+                command_name = _normalize_group_command_name(move_command_match.group(1))
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if not suite_extras.move_command(
+                    bucket, command_name, int(move_command_match.group(2))
+                ):
+                    await msg.reply_text("الأمر أو رقم الترتيب غير صحيح.")
+                    return True
+                group_custom_commands[str(chat.id)] = bucket
+                save_data()
+                await msg.reply_text(f"تم نقل /{command_name} إلى الترتيب {int(move_command_match.group(2))} ✅")
+                return True
+
+            async def _current_restriction_records(kind):
+                if kind == "ban":
+                    candidates = set(banned_users)
+                elif kind == "mute":
+                    candidates = set(muted_users)
+                else:
+                    candidates = set(banned_users) | set(muted_users)
+                candidate_ids = set()
+                for candidate_id in candidates:
+                    try:
+                        candidate_ids.add(int(candidate_id))
+                    except (TypeError, ValueError):
+                        continue
+                records = []
+                for uid in sorted(candidate_ids):
+                    try:
+                        member = await context.bot.get_chat_member(chat.id, uid)
+                    except Exception:
+                        continue
+                    status = getattr(member, "status", None)
+                    is_banned = status in ("kicked", "banned")
+                    is_muted = status == "restricted" and not bool(
+                        getattr(member, "can_send_messages", True)
+                    )
+                    if kind == "ban" and not is_banned:
+                        continue
+                    if kind == "mute" and not is_muted:
+                        continue
+                    if kind != "ban" and not is_banned and not is_muted:
+                        continue
+                    member_user = getattr(member, "user", None)
+                    name = (
+                        getattr(member_user, "full_name", None)
+                        or getattr(member_user, "first_name", None)
+                        or str(uid)
+                    )
+                    records.append({
+                        "id": uid,
+                        "name": name,
+                        "kind": "ban" if is_banned else "mute",
+                    })
+                records.sort(key=lambda record: record["id"])
+                return records
+
+            if command in {"كشف القيود", "سجل القيود", "المقيدين"}:
+                if not await _require_admin():
+                    return True
+                records = await _current_restriction_records("all")
+                await msg.reply_text(suite_extras.format_restriction_report(records))
+                return True
+            if command in {"قائمة المحظورين", "قايمة المحظورين", "قايمه المحظورين", "سجل المحظورين"}:
+                if not await _require_admin():
+                    return True
+                records = await _current_restriction_records("ban")
+                await msg.reply_text(suite_extras.format_restriction_report(records))
+                return True
+            if command in {"قائمة المكتومين", "قايمة المكتومين", "قايمه المكتومين", "سجل المكتومين"}:
+                if not await _require_admin():
+                    return True
+                records = await _current_restriction_records("mute")
+                await msg.reply_text(suite_extras.format_restriction_report(records))
+                return True
+
+            ban_match = re.fullmatch(
+                r"منع(?:\s+(.+?))?\s+(بالرد|بالنبذه|بالنبذة|بالاسم)", command
+            )
+            if ban_match:
+                if not await _require_admin():
+                    return True
+                value, mode = ban_match.groups()
+                replied = msg.reply_to_message
+                if mode == "بالاسم":
+                    if value:
+                        name = value.strip()
+                    elif replied and replied.from_user:
+                        name = (
+                            getattr(replied.from_user, "full_name", None)
+                            or replied.from_user.first_name
+                            or str(replied.from_user.id)
+                        )
+                    else:
+                        await msg.reply_text("اكتب الاسم أو رد على رسالة العضو.")
+                        return True
+                    name = " ".join(name.split())[:100]
+                    if not name:
+                        await msg.reply_text("اسم ممنوع غير صالح.")
+                        return True
+                    bucket = custom_banned_names.setdefault(str(chat.id), [])
+                    normalized_name = advanced.normalize_text(name)
+                    if any(advanced.normalize_text(item) == normalized_name for item in bucket):
+                        await msg.reply_text("هذا الاسم مضاف بالفعل.")
+                    else:
+                        bucket.append(name)
+                        protection_settings["name_filter"] = True
+                        save_data()
+                        await msg.reply_text("تمت إضافة الاسم إلى قائمة المنع ✅")
+                    return True
+                if value:
+                    banned_text = value.strip()
+                elif replied:
+                    banned_text = (replied.text or replied.caption or "").strip()
+                else:
+                    await msg.reply_text("اكتب النص أو رد على رسالة تحتوي النص.")
+                    return True
+                banned_text = " ".join(banned_text.split())[:200]
+                if not banned_text:
+                    await msg.reply_text("النص الممنوع غير صالح.")
+                    return True
+                bucket = custom_bad_words.setdefault(str(chat.id), [])
+                normalized_text = advanced.normalize_text(banned_text)
+                if any(advanced.normalize_text(item) == normalized_text for item in bucket):
+                    await msg.reply_text("هذا النص مضاف بالفعل.")
+                else:
+                    bucket.append(banned_text)
+                    protection_settings["bad_words"] = True
+                    save_data()
+                    await msg.reply_text("تمت إضافة النص إلى قائمة المنع ✅")
+                return True
+
+            unban_match = re.fullmatch(
+                r"(?:الغاء|الغي|ازاله|ازالة)\s+منع(?:\s+(.+?))?\s+(بالرد|بالنبذه|بالنبذة|بالاسم)",
+                command,
+            )
+            if unban_match:
+                if not await _require_admin():
+                    return True
+                value, mode = unban_match.groups()
+                replied = msg.reply_to_message
+                if mode == "بالاسم":
+                    if value:
+                        name = value.strip()
+                    elif replied and replied.from_user:
+                        name = (
+                            getattr(replied.from_user, "full_name", None)
+                            or replied.from_user.first_name
+                            or str(replied.from_user.id)
+                        )
+                    else:
+                        await msg.reply_text("اكتب الاسم أو رد على رسالة العضو.")
+                        return True
+                    bucket = custom_banned_names.get(str(chat.id)) or []
+                    normalized_name = advanced.normalize_text(name)
+                    remaining = [
+                        item for item in bucket
+                        if advanced.normalize_text(item) != normalized_name
+                    ]
+                    if len(remaining) != len(bucket):
+                        custom_banned_names[str(chat.id)] = remaining
+                        if not remaining:
+                            custom_banned_names.pop(str(chat.id), None)
+                        save_data()
+                        await msg.reply_text("تم رفع المنع عن الاسم ✅")
+                    else:
+                        await msg.reply_text("الاسم غير موجود في قائمة المنع.")
+                    return True
+                if value:
+                    banned_text = value.strip()
+                elif replied:
+                    banned_text = (replied.text or replied.caption or "").strip()
+                else:
+                    await msg.reply_text("اكتب النص أو رد على الرسالة.")
+                    return True
+                bucket = custom_bad_words.get(str(chat.id)) or []
+                normalized_text = advanced.normalize_text(banned_text)
+                remaining = [
+                    item for item in bucket
+                    if advanced.normalize_text(item) != normalized_text
+                ]
+                if len(remaining) != len(bucket):
+                    custom_bad_words[str(chat.id)] = remaining
+                    if not remaining:
+                        custom_bad_words.pop(str(chat.id), None)
+                    save_data()
+                    await msg.reply_text("تم رفع المنع عن النص ✅")
+                else:
+                    await msg.reply_text("النص غير موجود في قائمة المنع.")
+                return True
+
+            if command in {
+                "النبذات الممنوعه", "النبذات الممنوعة", "قائمة المنع", "قائمه المنع",
+                "قايمة المنع", "قايمه المنع", "قائمة النبذات", "قايمة النبذات", "قايمه النبذات",
+            }:
+                if not await _require_admin():
+                    return True
+                await msg.reply_text(
+                    suite_extras.format_ban_list(
+                        custom_bad_words.get(str(chat.id)) or [],
+                        custom_banned_names.get(str(chat.id)) or [],
+                    )
+                )
+                return True
+            if command in {
+                "الاسماء الممنوعه", "الاسماء الممنوع\u0629", "قائمة الاسماء", "قائمه الاسماء",
+                "قايمة الاسماء", "قايمه الاسماء",
+            }:
+                if not await _require_admin():
+                    return True
+                entries = custom_banned_names.get(str(chat.id)) or []
+                await msg.reply_text(
+                    "✦ الأسماء الممنوعة ✦\n"
+                    + ("\n".join(f"⌯ {item} ↢ ممنوع" for item in entries) if entries else "لا توجد أسماء ممنوعة.")
+                )
+                return True
+            if command in {
+                "مسح النبذات الممنوعه", "مسح النبذات الممنوع\u0629", "مسح قائمة المنع", "مسح قائمه المنع",
+                "مسح قايمة المنع", "مسح قايمه المنع",
+            }:
+                if not await _require_admin():
+                    return True
+                custom_bad_words.pop(str(chat.id), None)
+                custom_banned_names.pop(str(chat.id), None)
+                save_data()
+                await msg.reply_text("تم مسح النصوص والأسماء من قائمة المنع.")
+                return True
+            if command in {"مسح الاسماء الممنوعه", "مسح الاسماء الممنوع\u0629"}:
+                if not await _require_admin():
+                    return True
+                custom_banned_names.pop(str(chat.id), None)
+                save_data()
+                await msg.reply_text("تم مسح الأسماء الممنوعة.")
+                return True
+
+            if command in {"تفعيل الانذار", "تعطيل الانذار"}:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["warning_enabled"] = command == "تفعيل الانذار"
+                save_data()
+                await msg.reply_text("تم تحديث إعداد نظام الإنذار ✅")
+                return True
+            if command == "انذاراتي":
+                record = manual_warnings.get(f"{chat.id}:{uid}") or {}
+                reasons = record.get("reasons") or []
+                lines = [f"✦ إنذاراتي ✦\nالعدد: {int(record.get('count', 0) or 0)}"]
+                lines.extend(f"⌯ {item[1] if isinstance(item, list) and len(item) > 1 else item} ↢ سبب" for item in reasons[-5:])
+                await msg.reply_text("\n".join(lines))
+                return True
+            if command in {"مسح انذار", "مسح انذارات", "مسح الانذارات", "حذف انذارات"} and msg.reply_to_message and msg.reply_to_message.from_user:
+                if not await _require_admin():
+                    return True
+                target_id = msg.reply_to_message.from_user.id
+                key = f"{chat.id}:{target_id}"
+                record = manual_warnings.get(key)
+                if command == "مسح انذار" and record:
+                    reasons = record.get("reasons") or []
+                    if reasons:
+                        reasons.pop()
+                    record["count"] = max(0, int(record.get("count", 0) or 0) - 1)
+                    if not reasons and not record["count"]:
+                        manual_warnings.pop(key, None)
+                else:
+                    manual_warnings.pop(key, None)
+                save_data()
+                await msg.reply_text("تم تحديث إنذارات العضو ✅")
+                return True
+
+        if is_group:
+            welcome_set_match = re.fullmatch(
+                r"(?:وضع|تغيير)\s+(?:ترحيب|الترحيب)\s+([\s\S]+)", raw
+            )
+            if welcome_set_match:
+                if not await _require_admin():
+                    return True
+                welcome_text = welcome_set_match.group(1).strip()
+                if not welcome_text or len(welcome_text) > 3900:
+                    await msg.reply_text("نص الترحيب يجب أن يكون من 1 إلى 3900 حرف.")
+                    return True
+                welcome_data.update({
+                    "mode": "custom",
+                    "custom_text": welcome_text,
+                    "custom_entities": [],
+                    "locked": False,
+                })
+                save_data()
+                await msg.reply_text("تم حفظ نص الترحيب وتفعليه ✅")
+                return True
+            if command == "مسح الترحيب":
+                if not await _require_admin():
+                    return True
+                welcome_data.update({
+                    "mode": "default",
+                    "custom_text": "",
+                    "custom_entities": [],
+                    "locked": True,
+                })
+                save_data()
+                await msg.reply_text("تم مسح نص الترحيب وإيقافه.")
+                return True
+            if command == "الترحيب":
+                if not await _require_admin():
+                    return True
+                await msg.reply_text(
+                    f"✦ الترحيب ✦\nالحالة: {'مفعّل' if not welcome_data.get('locked') else 'متوقف'}\n"
+                    f"النوع: {'مخصص' if welcome_data.get('mode') == 'custom' else 'افتراضي'}\n"
+                    f"الثانوي: {'مفعّل' if _advanced_chat_settings(chat.id).get('secondary_welcome') else 'معطّل'}"
+                )
+                return True
+            if command in {"تفعيل الترحيب الثانوي", "تعطيل الترحيب الثانوي"}:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["secondary_welcome"] = command == "تفعيل الترحيب الثانوي"
+                save_data()
+                await msg.reply_text("تم تحديث الترحيب الثانوي ✅")
+                return True
+
+            join_mode_commands = {
+                "قبول الطلبات تلقائيا": "auto_accept",
+                "قبول الطلبات تلقائي": "auto_accept",
+                "تفعيل قبول الطلبات": "auto_accept",
+                "رفض الطلبات تلقائيا": "auto_reject",
+                "رفض الطلبات تلقائي": "auto_reject",
+                "طلبات انضمام يدوي": "manual",
+                "تعطيل قبول الطلبات": "manual",
+            }
+            if command == "اعدادات الطلبات":
+                if not await _require_admin():
+                    return True
+                mode = join_request_settings.get(chat.id, "manual")
+                labels = {
+                    "auto_accept": "القبول التلقائي",
+                    "auto_reject": "الرفض التلقائي",
+                    "manual": "المراجعة اليدوية",
+                }
+                await msg.reply_text(f"✦ اعدادات الطلبات ✦\nالوضع: {labels.get(mode, mode)}")
+                return True
+            if command in join_mode_commands:
+                if not await _require_admin():
+                    return True
+                join_request_settings[chat.id] = join_mode_commands[command]
+                save_data()
+                await msg.reply_text("تم حفظ إعداد طلبات الانضمام ✅")
+                return True
+
+            if command in {"تفعيل ردود البوت", "تعطيل ردود البوت"}:
+                if not await _require_admin():
+                    return True
+                _advanced_chat_settings(chat.id)["bot_replies_enabled"] = command == "تفعيل ردود البوت"
+                save_data()
+                await msg.reply_text("تم تحديث ردود البوت ✅")
+                return True
+
+            command_folded = advanced.normalize_text(command)
+            add_group_command = re.fullmatch(r"اضف\s+امر\s+([\s\S]+)", raw)
+            if add_group_command:
+                if not await _require_admin():
+                    return True
+                payload = add_group_command.group(1).strip()
+                replied = msg.reply_to_message
+                if "|" in payload:
+                    command_name, command_value = payload.split("|", 1)
+                elif replied:
+                    command_name = payload
+                    command_value = replied.text or replied.caption or ""
+                else:
+                    await msg.reply_text("الصيغة: اضف امر <اسم> | <نص الرد>")
+                    return True
+                command_name = _normalize_group_command_name(command_name)
+                command_value = command_value.strip()
+                if (
+                    not command_name
+                    or len(command_name) > 32
+                    or not re.fullmatch(r"[\w\u0600-\u06ff ]+", command_name, re.UNICODE)
+                    or command_name in CUSTOM_COMMAND_RESERVED
+                    or not command_value
+                ):
+                    await msg.reply_text("اسم الأمر أو نص الرد غير صالح، أو الاسم محجوز.")
+                    return True
+                bucket = group_custom_commands.setdefault(str(chat.id), {})
+                bucket[command_name] = {
+                    "action": "fixed_reply",
+                    "value": command_value[:3900],
+                    "enabled": True,
+                    "by": uid,
+                }
+                save_data()
+                await msg.reply_text(f"تم إضافة الأمر /{command_name} لهذا الجروب ✅")
+                return True
+            delete_group_command = re.fullmatch(
+                r"(?:حذف|مسح|شيل)\s+امر\s+(.+)", command_folded
+            )
+            if delete_group_command:
+                if not await _require_admin():
+                    return True
+                command_name = _normalize_group_command_name(delete_group_command.group(1))
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if command_name in bucket:
+                    bucket.pop(command_name, None)
+                    if not bucket:
+                        group_custom_commands.pop(str(chat.id), None)
+                    save_data()
+                    await msg.reply_text("تم حذف الأمر ✅")
+                else:
+                    await msg.reply_text("الأمر غير موجود.")
+                return True
+            toggle_group_command = re.fullmatch(
+                r"(تفعيل|تعطيل)\s+امر\s+(.+)", command_folded
+            )
+            if toggle_group_command:
+                if not await _require_admin():
+                    return True
+                verb, raw_name = toggle_group_command.groups()
+                command_name = _normalize_group_command_name(raw_name)
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if command_name not in bucket:
+                    await msg.reply_text("الأمر غير موجود.")
+                else:
+                    bucket[command_name]["enabled"] = verb == "تفعيل"
+                    save_data()
+                    await msg.reply_text("تم تحديث حالة الأمر ✅")
+                return True
+            if command_folded in {"الاوامر المضافه", "اوامر الجروب المخصصه"}:
+                if not await _require_admin():
+                    return True
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if not bucket:
+                    await msg.reply_text("لا توجد أوامر مضافة في هذا الجروب.")
+                else:
+                    lines = ["✦ الأوامر المضافة ✦"]
+                    lines.extend(
+                        f"⌯ /{name} ↢ {'مفعّل' if item.get('enabled', True) else 'معطّل'}"
+                        for name, item in bucket.items()
+                    )
+                    await msg.reply_text("\n".join(lines))
+                return True
+            if command_folded == "مسح الاوامر المضافه":
+                if not await _require_admin():
+                    return True
+                group_custom_commands.pop(str(chat.id), None)
+                save_data()
+                await msg.reply_text("تم مسح أوامر الجروب المضافة.")
+                return True
+
+            if command_folded == "تكرار":
+                if msg.reply_to_message:
+                    if not await _require_admin():
+                        return True
+                    protection_settings["spam"] = True
+                    save_data()
+                    await msg.reply_text("تم تفعيل حماية التكرار في هذه المجموعة ✅")
+                else:
+                    await msg.reply_text(
+                        f"حماية التكرار: {'مفعّلة' if protection_settings.get('spam') else 'معطّلة'}\n"
+                        "استخدم تكرار بالرد لتفعيلها، أو اضف كلمة تكرار <كلمة>."
+                    )
+                return True
+            if command_folded in {"كلمات التكرار", "قائمة كلمات التكرار", "قايمه كلمات التكرار"}:
+                if not await _require_admin():
+                    return True
+                entries = repeat_words.get(str(chat.id)) or []
+                await msg.reply_text(
+                    "✦ كلمات التكرار ✦\n"
+                    + ("\n".join(f"⌯ {word} ↢ ممنوع" for word in entries) if entries else "لا توجد كلمات تكرار.")
+                )
+                return True
+            add_repeat_match = re.fullmatch(
+                r"(?:اضف|ضيف)\s+(?:كلمة|كلمه)\s+تكرار\s+([\s\S]+)", raw, flags=re.IGNORECASE
+            )
+            if add_repeat_match:
+                if not await _require_admin():
+                    return True
+                word = " ".join(add_repeat_match.group(1).split())[:100]
+                if not word:
+                    await msg.reply_text("كلمة التكرار غير صالحة.")
+                    return True
+                bucket = repeat_words.setdefault(str(chat.id), [])
+                normalized_word = advanced.normalize_text(word)
+                if any(advanced.normalize_text(item) == normalized_word for item in bucket):
+                    await msg.reply_text("كلمة التكرار مضافة بالفعل.")
+                else:
+                    bucket.append(word)
+                    protection_settings["spam"] = True
+                    save_data()
+                    await msg.reply_text("تمت إضافة كلمة التكرار ✅")
+                return True
+            delete_repeat_match = re.fullmatch(
+                r"(?:مسح|حذف|شيل)\s+كلمه\s+تكرار(?:\s*\+)?\s+(.+)", command_folded
+            )
+            if delete_repeat_match:
+                if not await _require_admin():
+                    return True
+                word = delete_repeat_match.group(1).strip().lstrip("+").strip()
+                bucket = repeat_words.get(str(chat.id)) or []
+                normalized_word = advanced.normalize_text(word)
+                remaining = [
+                    item for item in bucket
+                    if advanced.normalize_text(item) != normalized_word
+                ]
+                if len(remaining) != len(bucket):
+                    repeat_words[str(chat.id)] = remaining
+                    if not remaining:
+                        repeat_words.pop(str(chat.id), None)
+                    save_data()
+                    await msg.reply_text("تم حذف كلمة التكرار ✅")
+                else:
+                    await msg.reply_text("كلمة التكرار غير موجودة.")
+                return True
+            if command_folded == "مسح كلمات التكرار":
+                if not await _require_admin():
+                    return True
+                repeat_words.pop(str(chat.id), None)
+                save_data()
+                await msg.reply_text("تم مسح كلمات التكرار.")
+                return True
+
+            settings = _advanced_chat_settings(chat.id)
+            if command in {
+                "تفعيل المسح التلقائي", "تعطيل المسح التلقائي",
+                "تفعيل امسح", "تعطيل امسح",
+            }:
+                if not await _require_admin():
+                    return True
+                settings["auto_clean_enabled"] = command.startswith("تفعيل")
+                save_data()
+                await msg.reply_text("تم تحديث إعداد المسح التلقائي ✅")
+                return True
+            if command == "امسح":
+                await msg.reply_text(
+                    f"✦ المسح التلقائي ✦\nالحالة: {'مفعّل' if settings.get('auto_clean_enabled') else 'معطّل'}\n"
+                    f"العدد: {settings.get('auto_clean_count', 10)}\n"
+                    f"الفاصل: {settings.get('auto_clean_interval', 300)} ثانية"
+                )
+                return True
+            clean_count_match = re.fullmatch(
+                r"وضع\s+عدد\s+المسح(?:\s*\+)?\s*(\d{1,3})", command
+            )
+            if clean_count_match:
+                if not await _require_admin():
+                    return True
+                settings["auto_clean_count"] = max(1, min(100, int(clean_count_match.group(1))))
+                save_data()
+                await msg.reply_text("تم حفظ عدد المسح ✅")
+                return True
+            clean_now_match = re.fullmatch(r"تنظيف\s+(\d{1,3})", command)
+            if clean_now_match:
+                if not await _require_admin():
+                    return True
+                amount = max(1, min(100, int(clean_now_match.group(1))))
+                status = await msg.reply_text(f"جاري مسح آخر {amount} رسالة...")
+                deleted = await _delete_recent_messages(
+                    chat.id, amount, keep_id=msg.message_id, context=context
+                )
+                await status.edit_text(f"تم مسح {deleted} رسالة.")
+                return True
+            clean_time_match = re.fullmatch(
+                r"(?:تعيين|وضع)\s+وقت\s+المسح(?:\s*\+)?\s*(\d{1,2}:\d{2})", command
+            )
+            if clean_time_match:
+                if not await _require_admin():
+                    return True
+                clock = suite_extras.parse_clock(clean_time_match.group(1))
+                if not clock:
+                    await msg.reply_text("الوقت بصيغة HH:MM مثال: 03:00")
+                    return True
+                settings["auto_clean_time"] = clock
+                save_data()
+                await msg.reply_text(f"تم تعيين وقت المسح على {clock} UTC ✅")
+                return True
+            if command in {"تفعيل المسح التلقائي بالوقت", "تعطيل المسح التلقائي بالوقت"}:
+                if not await _require_admin():
+                    return True
+                settings["auto_clean_time_enabled"] = command.startswith("تفعيل")
+                save_data()
+                await msg.reply_text("تم تحديث المسح المجدول ✅")
+                return True
+            if command in {"تفعيل الوضع الليلي", "تعطيل الوضع الليلي"}:
+                if not await _require_admin():
+                    return True
+                settings["night_enabled"] = command == "تفعيل الوضع الليلي"
+                save_data()
+                await msg.reply_text("تم تحديث الوضع الليلي ✅")
+                return True
+            night_time_match = re.fullmatch(
+                r"(?:وضع|ضبط)\s+(?:الوقت\s+)?الليلي\s+(\d{1,2}:\d{2})\s+(\d{1,2}:\d{2})",
+                command,
+            )
+            if night_time_match:
+                if not await _require_admin():
+                    return True
+                start = suite_extras.parse_clock(night_time_match.group(1))
+                end = suite_extras.parse_clock(night_time_match.group(2))
+                if not start or not end or start == end:
+                    await msg.reply_text("اكتب بداية ونهاية صحيحتين، مثال: وضع الوقت الليلي 22:00 06:00")
+                    return True
+                settings["night_start"] = start
+                settings["night_end"] = end
+                save_data()
+                await msg.reply_text(f"تم حفظ الوقت الليلي {start} إلى {end} UTC ✅")
+                return True
+            if command == "اعدادات التنظيف":
+                await msg.reply_text(
+                    f"✦ اعدادات التنظيف ✦\n"
+                    f"التلقائي: {'مفعّل' if settings.get('auto_clean_enabled') else 'معطّل'}\n"
+                    f"المجدول: {'مفعّل' if settings.get('auto_clean_time_enabled') else 'معطّل'} {settings.get('auto_clean_time', '03:00')} UTC\n"
+                    f"الليلي: {'مفعّل' if settings.get('night_enabled') else 'معطّل'} {settings.get('night_start', '22:00')}-{settings.get('night_end', '06:00')} UTC\n"
+                    f"عدد المسح: {settings.get('auto_clean_count', 10)}"
+                )
+                return True
+            if command in {"تفعيل مسح الروابط التلقائي", "تعطيل مسح الروابط التلقائي"}:
+                if not await _require_admin():
+                    return True
+                content_delete_settings["link"] = 0 if command.startswith("تفعيل") else -1
+                save_data()
+                await msg.reply_text("تم تحديث حذف الروابط التلقائي ✅")
+                return True
+            if command == "عدد الروابط":
+                await msg.reply_text(f"حد تنظيف الروابط: {settings.get('link_cleanup_limit', 50)}")
+                return True
+            link_limit_match = re.fullmatch(
+                r"وضع\s+عدد\s+مسح\s+الروابط(?:\s*\+)?\s*(\d{1,3})", command
+            )
+            if link_limit_match:
+                if not await _require_admin():
+                    return True
+                settings["link_cleanup_limit"] = max(1, min(100, int(link_limit_match.group(1))))
+                save_data()
+                await msg.reply_text("تم حفظ حد تنظيف الروابط ✅")
+                return True
+            filtered_clean_match = re.fullmatch(r"(?:تنظيف|مسح)\s+(.+)", command)
+            if filtered_clean_match:
+                kind = suite_extras.content_kind(filtered_clean_match.group(1))
+                if kind:
+                    if not await _require_admin():
+                        return True
+                    status = await msg.reply_text("جاري البحث عن المحتوى المتطابق في التتبع الحالي...")
+                    deleted, found = await _delete_recent_matching(
+                        chat.id,
+                        kind,
+                        keep_id=msg.message_id,
+                        context=context,
+                        limit=settings.get("link_cleanup_limit", 50) if kind == "link" else 50,
+                    )
+                    await status.edit_text(
+                        f"تم مسح {deleted} رسالة من {found} رسالة مطابقة في التتبع الحالي."
+                    )
+                    return True
+
+        creation_match = re.fullmatch(r"(شعر|راب|غنيلي)\s+([\s\S]+)", raw, flags=re.IGNORECASE)
+        if creation_match:
+            prompt = suite_extras.creative_prompt(creation_match.group(1), creation_match.group(2))
+            if not prompt:
+                await msg.reply_text("اكتب الموضوع بعد الأمر، مثال: شعر عن الصداقة")
+                return True
+            status = await msg.reply_text("جاري توليد النص محليًا...")
+
+            def _generate_creation():
+                system_prompt, user_prompt = prompt
+                llm = _ai_get_llm()
+                output = llm.create_chat_completion(
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    max_tokens=180,
+                    temperature=0.8,
+                )
+                return str(output["choices"][0]["message"]["content"] or "").strip()
+
+            try:
+                generated = await asyncio.to_thread(_generate_creation)
+                if not generated:
+                    raise ValueError("empty generation")
+                await status.edit_text(generated[:3900])
+            except Exception as generation_exc:
+                print(f"[CREATION] {type(generation_exc).__name__}: {generation_exc!r}", flush=True)
+                await status.edit_text(
+                    "المساعد الذكي مش متاح دلوقتي — اتأكد إن ملف الموديل موجود وشغّل البوت من جديد."
+                )
+            return True
+
+        if await handle_google_ai_media(update, context):
+            return True
+
+        unsupported_media_match = re.fullmatch(
+            r"(متحركه|فيديو)(?:\s+([\s\S]+))?", raw
+        )
+        if unsupported_media_match and (
+            unsupported_media_match.group(1) != "فيديو" or unsupported_media_match.group(2)
+        ):
+            await msg.reply_text(
+                "توليد الفيديو والصور المتحركة يحتاج مزود وسائط مخصص؛ "
+                "Google AI المستخدم هنا لتوليد الصور وتعديلها فقط."
+            )
+            return True
+
+        return False
+
+    async def handle_extended_suite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+        msg = update.message
+        chat = update.effective_chat
+        if not msg or not chat or chat.type not in ("group", "supergroup"):
+            return False
+        user = update.effective_user
+        if not user or user.is_bot:
+            return False
+        raw = (msg.text or "").strip()
+        if not raw:
+            return False
+        uid = user.id
+        if active_settings_chat != chat.id:
+            activate_chat_settings(chat.id)
+        command = _normalize_protection_command(raw)
+        is_owner = uid == OWNER_ID
+        _admin_state = {"value": None}
+
+        async def _is_admin():
+            if _admin_state["value"] is None:
+                _admin_state["value"] = is_owner or await _is_protection_admin(chat.id, uid, context)
+            return _admin_state["value"]
+
+        def _usage():
+            return (
+                "الصيغة: اضف رد Keyword | نص الرد\n"
+                "مثال: اضف رد اهلا | اهلا بيك في الجروب\n"
+                "أو رد على رسالة وسيكتب الكلمة فقط وياخذ البوت نصها كرد."
+            )
+
+        def _extract_payload(rest):
+            if "|" in rest:
+                keyword_part, reply_text = rest.split("|", 1)
+                return keyword_part.strip(), reply_text.strip()
+            replied = msg.reply_to_message
+            if replied is not None:
+                replied_text = (replied.text or replied.caption or "").strip()
+                if replied_text:
+                    return rest.strip(), replied_text
+            return None, None
+
+        if command in {
+            "اوامر موسعه", "القائمه الموسعه", "قائمه الاوامر الموسعه",
+            "القايمه الموسعه", "قايمه الاوامر الموسعه",
+        }:
+            await msg.reply_text(extended_help_text())
+            return True
+
+        if command == "اطردني":
+            if not protection_settings.get("kickme_enabled", True):
+                await msg.reply_text("امر اطردني معطل في هذه المجموعة.")
+                return True
+            if await _is_admin():
+                await msg.reply_text("المشرفون والمالك لا يمكنهم استخدام اطردني.")
+                return True
+            await msg.reply_text(_helper_style_text("✅ تـم تنفيـذ طلبـك بخروجـك من المجموعـه."))
+            try:
+                await context.bot.ban_chat_member(chat.id, uid)
+            except Exception as exc:
+                print(f"[KICKME] failed chat={chat.id} user={uid}: {type(exc).__name__}", flush=True)
+            return True
+
+        if command in {"اعدادات رد", "اعدادات الردود"}:
+            if not await _is_admin():
+                return False
+            chat_state = extended_replies.get(str(chat.id)) or {}
+            labels = (
+                ("العامة", "enabled"),
+                ("الأعضاء", "member_enabled"),
+                ("المدير", "manager_enabled"),
+                ("المطور", "dev_enabled"),
+            )
+            lines = ["✦ اعدادات الردود ✦"]
+            lines.extend(
+                f"⌯ {label} ↢ {'مفعّل' if chat_state.get(field, True) else 'معطّل'}"
+                for label, field in labels
+            )
+            await msg.reply_text("\n".join(lines))
+            return True
+
+        toggle_match = re.fullmatch(r"(تفعيل|تعطيل)\s+(الردود|ردود الاعضاء|ردود المطور|ردود المدير)", command)
+        if toggle_match:
+            verb, target = toggle_match.groups()
+            if target == "ردود المطور" and not is_owner:
+                return False
+            if not await _is_admin():
+                return False
+            field = {
+                "الردود": "enabled",
+                "ردود الاعضاء": "member_enabled",
+                "ردود المطور": "dev_enabled",
+                "ردود المدير": "manager_enabled",
+            }[target]
+            set_enabled(extended_replies, chat.id, field, verb == "تفعيل")
+            save_data()
+            state = "مفعّل" if verb == "تفعيل" else "معطّل"
+            await msg.reply_text(f"تم {state} {target} في هذه المجموعة ✅")
+            return True
+
+        kind_words = {
+            "رد": "general", "رد متعدد": "multi", "ردي": "member",
+            "رد مطور": "dev", "رد مدير": "manager",
+        }
+        add_match = re.fullmatch(r"اضف\s+(رد مطور|رد مدير|رد متعدد|ردي|رد)\s+(.+)", command)
+        if add_match:
+            kind_word, rest = add_match.groups()
+            kind = kind_words[kind_word]
+            if kind == "dev" and not is_owner:
+                await msg.reply_text("اضافة ردود المطور للمالك فقط.")
+                return True
+            if kind in ("general", "multi", "manager") and not await _is_admin():
+                return False
+            keyword_part, reply_text = _extract_payload(rest)
+            if not keyword_part or not reply_text:
+                await msg.reply_text(_usage())
+                return True
+            keywords = split_keywords(keyword_part) if kind == "multi" else [keyword_part]
+            if kind == "multi" and len(keywords) < 2:
+                await msg.reply_text("الرد المتعدد يحتاج كلمتين على الأقل: اضف رد متعدد ك1، ك2 | النص")
+                return True
+            result = add_entry(extended_replies, chat.id, kind, keywords, reply_text, uid)
+            save_data()
+            if result == "exists":
+                await msg.reply_text("الكلمة موجوده بالفعل، امسح الرد القديم أولًا.")
+            elif result == "invalid":
+                await msg.reply_text(_usage())
+            elif kind == "multi":
+                await msg.reply_text(_helper_style_text(f"✅ تـم حفـظ الـرد المتعدد: {len(keywords)} كـلمات."))
+            else:
+                await msg.reply_text(_helper_style_text("✅ تـم حفـظ الـرد بنجـاح."))
+            return True
+
+        if command in {"الردود", "الردود المتعدده", "ردود المطور", "ردود المدير", "ردود الاعضاء"}:
+            if command == "ردود المطور":
+                if not is_owner:
+                    return False
+                entries = list_kind(extended_replies, chat.id, "dev")
+                title = "ردود المطور"
+            elif command == "ردود المدير":
+                if not await _is_admin():
+                    return False
+                entries = list_kind(extended_replies, chat.id, "manager")
+                title = "ردود المدير"
+            elif command == "ردود الاعضاء":
+                entries = list_kind(extended_replies, chat.id, "member", by=uid)
+                title = "ردودك من ردود الاعضاء"
+            elif command == "الردود المتعدده":
+                if not await _is_admin():
+                    return False
+                entries = list_kind(extended_replies, chat.id, "multi")
+                title = "الردود المتعدده"
+            else:
+                if not await _is_admin():
+                    return False
+                entries = list_kind(extended_replies, chat.id, "general")
+                title = "الردود"
+            if not entries:
+                await msg.reply_text(f"لا توجد {title} مضافه في هذه المجموعة.")
+            else:
+                await msg.reply_text(format_entries(title, entries))
+            return True
+
+        del_match = re.fullmatch(r"(?:مسح|حذف)\s+(رد مطور|رد مدير|رد متعدد|ردي|رد)\s*(.*)", command)
+        if del_match:
+            kind_word, rest = del_match.groups()
+            kind = kind_words[kind_word]
+            if kind == "dev" and not is_owner:
+                return False
+            if kind in ("general", "multi", "manager") and not await _is_admin():
+                return False
+            if kind == "member" and not rest:
+                count = clear_kind(extended_replies, chat.id, "member", by=uid)
+                save_data()
+                await msg.reply_text(
+                    f"تم مسح {count} من ردودك." if count else "لا توجد ردود لك لمسحها."
+                )
+                return True
+            if not rest:
+                await msg.reply_text("اكتب كلمة الرد المطلوب مسحها: مسح رد Keyword")
+                return True
+            deleted = delete_entry(
+                extended_replies, chat.id, kind, rest.strip(),
+                by=uid if kind == "member" else None,
+            )
+            save_data()
+            await msg.reply_text("تم مسح الرد ✅" if deleted else "الرد غير موجود.")
+            return True
+
+        if command in {
+            "مسح الردود", "حذف الردود", "مسح الردود المتعدده", "حذف الردود المتعدده",
+            "مسح ردود المطور", "حذف ردود المطور", "مسح ردود المدير", "حذف ردود المدير",
+        }:
+            if command in {"مسح ردود المطور", "حذف ردود المطور"}:
+                if not is_owner:
+                    return False
+                kind = "dev"
+            elif command in {"مسح ردود المدير", "حذف ردود المدير"}:
+                if not await _is_admin():
+                    return False
+                kind = "manager"
+            elif command in {"مسح الردود المتعدده", "حذف الردود المتعدده"}:
+                if not await _is_admin():
+                    return False
+                kind = "multi"
+            else:
+                if not await _is_admin():
+                    return False
+                kind = "general"
+            count = clear_kind(extended_replies, chat.id, kind)
+            save_data()
+            await msg.reply_text(f"تم مسح {count} رد.")
+            return True
+
+        if raw.startswith("/"):
+            return False
+        hit = match_reply(extended_replies, chat.id, raw)
+        if hit:
+            _kind, entry = hit
+            try:
+                await msg.reply_text(entry["text"])
+            except Exception:
+                pass
+            return True
+        return False
 
     async def handle_admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
         global flash_threshold, flash_window_seconds
@@ -7696,6 +9976,9 @@ try:
 
             warn_match = re.fullmatch(r"انذر(?:\s+(.+))?", text)
             if warn_match and reply_to and reply_to.from_user:
+                if not _advanced_chat_settings(chat_id).get("warning_enabled", True):
+                    await update.message.reply_text("نظام الإنذار معطل في هذه المجموعة.")
+                    return True
                 warn_target = reply_to.from_user
                 if warn_target.is_bot or warn_target.id == context.bot.id:
                     await update.message.reply_text("لا يمكن إنذار البوتات.")
@@ -10300,23 +12583,30 @@ try:
         btn_label = "فك الكتم" if kind == "muted" else "فك الحظر"
         title = "المكتومين" if kind == "muted" else "المحظورين"
         rows = []
-        for uid_s in list(source.keys())[:20]:
+        candidate_ids = set()
+        for uid_s in source.keys():
             try:
-                uid = int(uid_s)
+                candidate_ids.add(int(uid_s))
             except (TypeError, ValueError):
                 continue
-            name = ""
+        for uid in sorted(candidate_ids):
             try:
                 member = await bot.get_chat_member(int(chat_id), uid)
-                u = getattr(member, "user", None)
-                name = " ".join(
-                    part for part in (
-                        getattr(u, "first_name", "") or "",
-                        getattr(u, "last_name", "") or "",
-                    ) if part
-                )
             except Exception:
-                name = ""
+                continue
+            status = getattr(member, "status", None)
+            if kind == "muted":
+                if status != "restricted" or bool(getattr(member, "can_send_messages", True)):
+                    continue
+            elif status not in ("kicked", "banned"):
+                continue
+            u = getattr(member, "user", None)
+            name = " ".join(
+                part for part in (
+                    getattr(u, "first_name", "") or "",
+                    getattr(u, "last_name", "") or "",
+                ) if part
+            )
             shown = (name or f"مستخدم {uid}").strip()[:20]
             rows.append([
                 InlineKeyboardButton(
@@ -10324,6 +12614,9 @@ try:
                     callback_data=f"{action}{uid}",
                 )
             ])
+            if len(rows) >= 20:
+                break
+        shown_count = len(rows)
         if not rows:
             rows.append([InlineKeyboardButton("لا يوجد أحد", callback_data="custom_welcome_noop")])
         rows.append([
@@ -10332,7 +12625,7 @@ try:
         ])
         text = (
             f"<b>قائمة {title}</b>\n"
-            f"العدد: {len(source)}\n"
+            f"العدد المعروض: {shown_count}\n"
             "اضغط على اسم العضو لفك الإجراء"
         )
         return text, InlineKeyboardMarkup(rows)
@@ -10751,6 +13044,7 @@ try:
             [InlineKeyboardButton(" المستخدمون", callback_data="owner_users", style="primary"),
              InlineKeyboardButton(" الحسابات المساعدة", callback_data="owner_assistants", style="success")],
             [InlineKeyboardButton("إعداد Telegram API", callback_data="owner_voice_api_settings", style="primary")],
+            [InlineKeyboardButton("إعداد Google AI", callback_data="owner_google_ai_settings", style="primary")],
             [InlineKeyboardButton("الاشتراك الاجباري", callback_data="owner_force_sub", style="success")],
             [InlineKeyboardButton(" Cookies YouTube", callback_data="owner_cookie_youtube", style="primary"),
              InlineKeyboardButton(" Cookies Fragment", callback_data="owner_cookie_fragment", style="success")],
@@ -10821,6 +13115,40 @@ try:
             "أرسل القيم من المحادثة الخاصة مع البوت. لن يعرض البوت قيمة API Hash بعد حفظها.\n"
             "الاختبار الخارجي اختياري. بعد حفظ القيم بصيغة صحيحة، يمكن بدء ربط الحساب المساعد مباشرة، وسيتم الاتصال الفعلي عند تسجيل دخوله.",
             reply_markup=owner_voice_api_keyboard(),
+            parse_mode="HTML",
+        )
+
+    def owner_google_ai_keyboard():
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("تعيين مفتاح Google AI", callback_data="owner_google_ai_key", style="primary")],
+            [InlineKeyboardButton("مسح المفتاح المحفوظ", callback_data="owner_google_ai_clear", style="danger")],
+            [back_btn("owner_control_nav", "رجوع للوحة المالك")],
+        ])
+
+    async def render_owner_google_ai_settings(update, context):
+        api_key, model = get_google_ai_credentials()
+        if not api_key:
+            key_status = "غير محدد"
+        elif google_ai_api_key_is_valid(api_key):
+            key_status = "محفوظ — لن يظهر قيمته"
+        else:
+            key_status = "الصيغة غير صالحة"
+        source = (
+            "لوحة المالك"
+            if GOOGLE_AI_API_KEY_CONFIG
+            else "متغيرات البيئة"
+            if GOOGLE_AI_API_KEY_DEFAULT
+            else "لا يوجد إعداد"
+        )
+        await update.callback_query.edit_message_text(
+            "<b>إعداد Google AI لتوليد الصور</b>\n\n"
+            f"الموديل: <code>{html.escape(model)}</code>\n"
+            f"المفتاح: <b>{key_status}</b>\n"
+            f"المصدر: <b>{source}</b>\n\n"
+            "أرسل مفتاح Google AI Studio من المحادثة الخاصة. "
+            "سيحذف البوت رسالة الإدخال بعد استلامها ولن يعرض المفتاح في اللوحة أو السجلات. "
+            "التحقق من الصيغة محلي فقط؛ توليد الصورة الفعلي يتم عند طلبها.",
+            reply_markup=owner_google_ai_keyboard(),
             parse_mode="HTML",
         )
 
@@ -11235,11 +13563,7 @@ try:
         "طرد", "كتم", "حظر", "قفل", "فتح", "مطور", "السورس", "سورس",
     }
     def _normalize_custom_command(value):
-        value = unicodedata.normalize("NFKC", str(value or "")).strip().lstrip("/")
-        value = "".join(ch for ch in value if not unicodedata.combining(ch))
-        value = value.translate(str.maketrans({"أ":"ا", "إ":"ا", "آ":"ا", "ٱ":"ا", "ى":"ي", "ؤ":"و", "ئ":"ي"}))
-        value = re.sub(r"\s+", " ", value).casefold().strip()
-        return value
+        return _normalize_group_command_name(value)
     def _custom_commands_for_user(user_id):
         bucket = custom_commands.setdefault(str(int(user_id)), {})
         if not isinstance(bucket, dict):
@@ -12131,6 +14455,7 @@ try:
                 )
                 return
             waiting_for_voice_api_test.discard(user_id)
+            waiting_for_google_ai_config.pop(user_id, None)
             if data == "owner_control_nav":
                 await render_owner_control(update, context)
                 return
@@ -12140,6 +14465,33 @@ try:
             if data == "owner_voice_api_settings":
                 waiting_for_voice_api_config.pop(user_id, None)
                 await render_owner_voice_api_settings(update, context)
+                return
+            if data == "owner_google_ai_settings":
+                waiting_for_google_ai_config.pop(user_id, None)
+                await render_owner_google_ai_settings(update, context)
+                return
+            if data == "owner_google_ai_key":
+                if update.effective_chat.type != "private":
+                    await query.answer(
+                        "افتح المحادثة الخاصة مع البوت لإرسال مفتاح Google AI بأمان.",
+                        show_alert=True,
+                    )
+                    return
+                waiting_for_google_ai_config[user_id] = True
+                await query.edit_message_text(
+                    "أرسل مفتاح Google AI Studio في هذه المحادثة الخاصة. "
+                    "سيحذف البوت رسالتك بعد استلامها ولن يعرض المفتاح لاحقًا.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [back_btn("owner_google_ai_settings", "إلغاء")]
+                    ]),
+                )
+                return
+            if data == "owner_google_ai_clear":
+                global GOOGLE_AI_API_KEY_CONFIG
+                GOOGLE_AI_API_KEY_CONFIG = ""
+                save_data()
+                await query.answer("تم مسح مفتاح Google AI المحفوظ.")
+                await render_owner_google_ai_settings(update, context)
                 return
             if data in ("owner_voice_api_id", "owner_voice_api_hash"):
                 if update.effective_chat.type != "private":
@@ -15846,7 +18198,8 @@ try:
         filter_names = (
             "links", "buttons", "usernames", "stickers", "custom_emoji", "other_bots", "rich_message", "photos", "videos", "porn",
             "voice", "documents", "gifs", "forward", "bad_words", "english",
-            "arabic_only", "spam",
+            "arabic_only", "spam", "invite_links", "hashtags", "persian",
+            "contacts", "inline", "long_text",
         )
         filter_enabled = any(ps.get(name) for name in filter_names) or targeted_admin_insult
         if not (
@@ -16253,8 +18606,10 @@ try:
                 if _full_name:
                     from profanity_filter import contains_profanity as _cp_name
 
-                    if _cp_name(_full_name, bad_words) or _text_hits_custom_words(
-                        chat_id, _full_name
+                    if (
+                        _cp_name(_full_name, bad_words)
+                        or _text_hits_custom_words(chat_id, _full_name)
+                        or _text_hits_custom_names(chat_id, _full_name)
                     ):
                         _name_key = (int(chat_id), int(uid))
                         _now_ts = time.time()
@@ -16326,6 +18681,18 @@ try:
         caption = (msg.caption or "").strip()
         if ps.get("links") and _message_contains_link(msg, text or caption):
             return await reject("ممنوع إرسال الروابط ")
+        if ps.get("invite_links") and contains_invite_link(text or caption):
+            return await reject("ممنوع إرسال روابط الدعوات ")
+        if ps.get("hashtags") and has_hashtags(text or caption):
+            return await reject("ممنوع إرسال الهشتاقات ")
+        if ps.get("persian") and has_persian(text or caption):
+            return await reject("ممنوع الكتابة بالفارسية ")
+        if ps.get("contacts") and msg.contact:
+            return await reject("ممنوع إرسال جهات الاتصال ")
+        if ps.get("inline") and getattr(msg, "via_bot", None) is not None:
+            return await reject("ممنوع إرسال رسائل الانلاين ")
+        if ps.get("long_text") and len(text or caption) >= int(ps.get("long_text_limit", 500) or 500):
+            return await reject("ممنوع إرسال الكلام الكثير ")
 
         # تطبق فلاتر النص على الرسائل وتعليقات الوسائط في الجروبات والقنوات.
         filter_text = text or caption
@@ -16378,6 +18745,8 @@ try:
                 return await reject("ممنوع إرسال الكلمات الإنجليزية ")
 
         if ps.get("spam"):
+            if _text_hits_repeat_words(chat_id, filter_text):
+                return await reject("ممنوع تكرار الكلمة المحددة")
             spam_actor_id = uid if uid is not None else chat_id
             spam_signature = _spam_text_signature(filter_text)
             lm = context.chat_data.setdefault("last_messages", {})
@@ -16506,7 +18875,7 @@ try:
             return None
 
     MASS_MENTION_PATTERN = re.compile(
-        r"^\s*(?:تاك|@الكل|@all)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]+))?\s*$",
+        r"^\s*(?:تاك|@الكل|@all|all)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]+))?\s*$",
         re.IGNORECASE,
     )
     MASS_MENTION_BATCH_SIZE = 6
@@ -16604,11 +18973,11 @@ try:
             )
         return True
 
-    async def handle_mass_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    async def handle_mass_mention(update: Update, context: ContextTypes.DEFAULT_TYPE, text_override=None) -> bool:
         msg = update.message
         if not msg or update.effective_chat.type not in ("group", "supergroup"):
             return False
-        text = (msg.text or "").strip()
+        text = (text_override if text_override is not None else (msg.text or "")).strip()
         if not text:
             return False
         match = MASS_MENTION_PATTERN.match(text)
@@ -16621,6 +18990,9 @@ try:
         if uid != OWNER_ID and uid not in admins_list and not await is_admin(update, context, uid):
             return False
         chat_id = int(msg.chat_id)
+        if not _advanced_chat_settings(chat_id).get("mass_mentions_enabled", True):
+            await msg.reply_text("أمر التاك معطل في هذه المجموعة؛ فعّله مشرف أولًا.")
+            return True
         now = time.monotonic()
         last_use = float(mass_mention_cooldowns.get(chat_id, 0.0))
         if now - last_use < MASS_MENTION_COOLDOWN:
@@ -16669,10 +19041,10 @@ try:
         header = (match.group(1) or "").strip()
         rich_header = ""
         try:
-            full_html = msg.text_html_urled or ""
+            full_html = "" if text_override is not None else (msg.text_html_urled or "")
         except Exception:
             full_html = ""
-        prefix = msg.text[: match.start(1)] if match.group(1) is not None else msg.text
+        prefix = text[: match.start(1)] if match.group(1) is not None else text
         if full_html and full_html.startswith(prefix):
             rich_header = full_html[len(prefix):].strip()
         if not rich_header and header:
@@ -16745,21 +19117,46 @@ try:
         return True
 
     async def handle_username_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-        """يعرض بيانات الحساب العامة فقط عند كتابة كشف @username."""
+        """يعرض بيانات الحساب العامة فقط عند كتابة كشف أو فحص @username."""
         message = update.message
         if not message or not message.text:
             return False
         text = message.text.strip()
         command_match = re.fullmatch(
-            r"(?:/)?كشف(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?",
+            r"(?:/)?(?P<command>كشف|فحص)(?:@[A-Za-z0-9_]+)?(?:\s+(?P<target>.*))?",
             text,
             flags=re.IGNORECASE | re.DOTALL,
         )
         if not command_match:
             return False
-        target = (command_match.group(1) or "").strip()
+        target = (command_match.group("target") or "").strip()
+        if command_match.group("command") == "فحص":
+            actor = update.effective_user
+            chat = update.effective_chat
+            allowed = False
+            if actor:
+                try:
+                    allowed = (
+                        actor.id == int(OWNER_ID)
+                        or actor.id in admins_list
+                        or await is_admin(update, context, actor.id)
+                    )
+                except Exception:
+                    allowed = actor.id == int(OWNER_ID) or actor.id in admins_list
+                if not allowed and chat.type in ("group", "supergroup"):
+                    settings = _advanced_chat_settings(chat.id)
+                    rank = advanced.get_rank(custom_ranks, chat.id, actor.id)
+                    allowed = bool(
+                        settings.get("super_enabled", False)
+                        and advanced.rank_level(rank) >= 4
+                    )
+            if not allowed:
+                await message.reply_text(
+                    "أمر فحص متاح للمالك والمشرفين، وللرتب العالية عند تفعيل وضع السوبر."
+                )
+                return True
         if not target:
-            await message.reply_text("اكتب اليوزر بعد الأمر، مثل: كشف @username")
+            await message.reply_text("اكتب اليوزر بعد الأمر، مثل: كشف @username أو فحص @username")
             return True
         if any(char.isspace() for char in target):
             if target.startswith("@"):
@@ -16796,7 +19193,7 @@ try:
                 "<b>معلومات المستخدم العامة</b>",
                 f"<b>الاسم:</b> {html.escape(str(full_name))}",
                 f"<b>اليوزر:</b> <code>@{html.escape(str(resolved_username))}</code>",
-                f"<b>المعرف:</b> <code>{int(user.id)}</code>",
+                f"<b>المعرف:</b> <code>{int(info.id)}</code>",
                 f"<b>النوع:</b> {user_kind}",
             ]
             if re.fullmatch(r"[A-Za-z0-9_]{5,32}", str(resolved_username)):
@@ -17136,13 +19533,16 @@ try:
             else:
                 await _send_text_message(text or " ")
             print(f"[WELCOME] custom {media_mode} welcome sent to {member.id} in {chat_id}", flush=True)
+            return True
         except Exception as exc:
             print(f"[WELCOME] فشل إرسال الترحيب المخصص في {chat_id}: {exc}", flush=True)
             if media:
                 try:
                     await _send_text_message(text or " ")
+                    return True
                 except Exception as fallback_error:
                     print(f"[WELCOME] فشل الإرسال الاحتياطي: {fallback_error}", flush=True)
+            return False
 
     async def send_welcome(chat_id, member, context, reply_to_message_id=None):
         activate_chat_settings(chat_id)
@@ -17154,17 +19554,18 @@ try:
         welcome_config["custom_buttons"] = [dict(item) for item in welcome_data.get("custom_buttons", [])]
         if welcome_config.get("locked"):
             print(f"[WELCOME] greeting skipped: reception is paused in chat {chat_id}", flush=True)
-            return
+            return False
         if member.id == context.bot.id:
-            return
+            return False
         if welcome_config.get("mode") == "custom":
             try:
                 chat = await context.bot.get_chat(chat_id)
                 group_title = getattr(chat, "title", None) or str(chat_id)
             except Exception:
                 group_title = str(chat_id)
-            await _send_custom_welcome(chat_id, member, context, group_title, welcome_config, reply_to_message_id)
-            return
+            return await _send_custom_welcome(
+                chat_id, member, context, group_title, welcome_config, reply_to_message_id
+            )
 
         # Keep the existing default greeting behavior unchanged.
         name = member.first_name or "عضو جديد"
@@ -17172,7 +19573,9 @@ try:
         link = f"https://t.me/{member.username}" if member.username else f"tg://user?id={member.id}"
         img = welcome_config.get("image_url") or "https://ik.imagekit.io/apkqvdjhg/IMG_20261008_021820_795.jpg"
         rules = welcome_config.get("rules", [])
-        rules_li = "".join(f"<li>{r}</li>\n" for r in rules)
+        rules_li = "".join(
+            f"<li>{html.escape(str(rule))}</li>\n" for rule in rules
+        ) or "<li>لا توجد قوانين مضافة حاليًا.</li>\n"
         btn_text = welcome_config.get("button_text", "𝖨𝗇𝖿𝗈𝗋𝗆𝖺𝗍𝗂𝗈𝗇 𝗈𝗋𝗀𝖺𝗇𝗂𝗓𝖺𝗍𝗂𝗈𝗇")
         btn_url  = welcome_config.get("button_url", "https://t.me/X_3GR_11")
         rich_html = (
@@ -17200,8 +19603,10 @@ try:
                 print(f" ترحيب أُرسل لـ {name}")
             else:
                 print(f" sendRichMessage ({resp.status_code}): {resp.text[:200]}")
+            return resp.status_code == 200
         except Exception as e:
             print(f" خطأ في الترحيب: {e}")
+            return False
 
     _welcomed_recently = {}
 
@@ -17223,12 +19628,47 @@ try:
             return
         if active_settings_chat != update.effective_chat.id:
             activate_chat_settings(update.effective_chat.id)
+        inviter = update.effective_user
+        if inviter and not inviter.is_bot:
+            inviter_name = (
+                getattr(inviter, "full_name", None)
+                or getattr(inviter, "first_name", None)
+                or str(inviter.id)
+            )
+            inviter_changed = False
+            for member in update.message.new_chat_members:
+                if not member or member.is_bot or member.id == inviter.id:
+                    continue
+                user_inviters[str(member.id)] = {
+                    "by": int(inviter.id),
+                    "name": inviter_name,
+                    "chat_id": int(update.effective_chat.id),
+                }
+                inviter_changed = True
+            if inviter_changed:
+                save_data()
         # نُبقي رسالة انضمام العضو حتى يرد عليها الترحيب مباشرة
         for m in update.message.new_chat_members:
             _remember_chat_member(update.effective_chat.id, m)
             if _already_welcomed(update.effective_chat.id, m.id):
                 continue
-            await send_welcome(update.effective_chat.id, m, context, update.message.message_id)
+            welcome_sent = await send_welcome(
+                update.effective_chat.id, m, context, update.message.message_id
+            )
+            if (
+                not welcome_sent
+                and not m.is_bot
+                and _advanced_chat_settings(update.effective_chat.id).get("secondary_welcome", False)
+            ):
+                try:
+                    await context.bot.send_message(
+                        update.effective_chat.id,
+                        f"أهلاً {m.first_name or 'عضو جديد'} 👋\n"
+                        f"نورت {update.effective_chat.title or 'الجروب'}.",
+                        reply_to_message_id=update.message.message_id,
+                    )
+                except Exception as secondary_welcome_exc:
+                    print(f"[WELCOME] secondary failed: {secondary_welcome_exc!r}", flush=True)
         if ai_event_rules.get(str(update.effective_chat.id)):
             for m in update.message.new_chat_members:
                 if m is None or m.id == context.bot.id:
@@ -17254,8 +19694,10 @@ try:
                 if _join_name:
                     from profanity_filter import contains_profanity as _cp_join
 
-                    if _cp_join(_join_name, bad_words) or _text_hits_custom_words(
-                        chat_id, _join_name
+                    if (
+                        _cp_join(_join_name, bad_words)
+                        or _text_hits_custom_words(chat_id, _join_name)
+                        or _text_hits_custom_names(chat_id, _join_name)
                     ):
                         _name_key = (chat_id, m.id)
                         _name_filter_muted[_name_key] = time.time()
@@ -17547,10 +19989,17 @@ try:
         if not msg or not getattr(msg, "text", None):
             return False
         actor = update.effective_user
-        if not actor:
+        if not actor or actor.is_bot:
             return False
         key = _normalize_custom_command(msg.text)
-        entry = _custom_commands_for_user(actor.id).get(key)
+        message_chat_id = getattr(getattr(msg, "chat", None), "id", None)
+        entry = (
+            group_custom_commands.get(str(message_chat_id), {}).get(key)
+            if message_chat_id is not None
+            else None
+        )
+        if entry is None:
+            entry = _custom_commands_for_user(actor.id).get(key)
         if not entry or not bool(entry.get("enabled", True)):
             return False
         action = entry.get("action")
@@ -17607,7 +20056,10 @@ try:
                 count = await context.bot.get_chat_member_count(msg.chat.id)
             except Exception:
                 count = "غير متاح"
-            await msg.reply_text(f"<b>{html.escape(str(msg.chat.title or 'المحادثة'))}</b>\nالايدي: <code>{msg.chat.id}</code>\nعدد الأعضاء: <b>{count}</b>", parse_mode="HTML")
+            settings = _advanced_chat_settings(msg.chat.id)
+            group_link = settings.get("group_link", "") if settings.get("group_link_enabled") else ""
+            link_line = f"\nرابط الجروب: {html.escape(str(group_link))}" if group_link else ""
+            await msg.reply_text(f"<b>{html.escape(str(msg.chat.title or 'المحادثة'))}</b>\nالايدي: <code>{msg.chat.id}</code>\nعدد الأعضاء: <b>{count}</b>{link_line}", parse_mode="HTML")
         elif action == "admins":
             admins = await context.bot.get_chat_administrators(msg.chat.id)
             await msg.reply_text("<b>المشرفون</b>\n\n" + "\n".join(f"• {_html_user_link(a.user)}" for a in admins), parse_mode="HTML")
@@ -17633,7 +20085,7 @@ try:
     # ══════════════════════════════════════════════════════
 
     async def search_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        global active_assistant, VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG, VOICE_API_CREDENTIALS_TESTED
+        global active_assistant, VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG, VOICE_API_CREDENTIALS_TESTED, GOOGLE_AI_API_KEY_CONFIG
         if not update.message:
             return
         update_id = getattr(update, "update_id", None)
@@ -17643,7 +20095,20 @@ try:
                 print(f"[DEDUP] تجاهلت تحديثًا مكررًا: {update_id}", flush=True)
                 return
             _processed_message_update_ids.add(update_id)
-            print(f"[FLOW] pass chat={update.effective_chat.id} user={update.effective_user.id} text={(update.message.text or update.message.caption or '')[:40]!r}", flush=True)
+            flow_user_id = getattr(update.effective_user, "id", None)
+            sensitive_flow = (
+                flow_user_id in waiting_for_google_ai_config
+                or flow_user_id in waiting_for_voice_api_config
+                or flow_user_id in waiting_for_voice_api_test
+                or flow_user_id in waiting_for_cookie_upload
+                or flow_user_id in assistant_login_states
+            )
+            flow_log_text = (
+                "[redacted]"
+                if sensitive_flow
+                else (update.message.text or update.message.caption or "")[:40]
+            )
+            print(f"[FLOW] pass chat={update.effective_chat.id} user={update.effective_user.id} text={flow_log_text!r}", flush=True)
             _processed_message_update_order.append(update_id)
             while len(_processed_message_update_ids) > len(_processed_message_update_order):
                 _processed_message_update_ids.discard(_processed_message_update_order.popleft())
@@ -17808,6 +20273,22 @@ try:
                 print("[FLOW] DROPPED: check_protection", flush=True)
                 return
             protection_checked = True
+            await _schedule_suite_cleanup(update, context)
+            if (
+                not update.effective_user.is_bot
+                and uid != int(OWNER_ID)
+                and not update.message.new_chat_members
+                and not update.message.left_chat_member
+                and _advanced_chat_settings(update.effective_chat.id).get("trend_enabled", True)
+            ):
+                advanced.record_trend(
+                    trend_stats,
+                    update.effective_chat.id,
+                    uid,
+                    getattr(update.effective_user, "full_name", None)
+                    or getattr(update.effective_user, "first_name", None)
+                    or "مستخدم",
+                )
 
         # الفلاتر النشطة تُطبّق قبل معالجة الرسائل كرابط أو بحث أو أمر خاص.
         early_text = (update.message.text or "").strip()
@@ -17816,6 +20297,10 @@ try:
             await _start_flag_quiz(update, context)
             return
         if await _check_flag_quiz_answer(update, context):
+            return
+        if await handle_advanced_suite(update, context):
+            return
+        if await handle_suite_extras(update, context):
             return
         if await handle_collect_members_command(update, context):
             return
@@ -17832,6 +20317,8 @@ try:
         admin_command_handled = await handle_admin_commands(update, context)
         print(f"[FLOW] admin_handled={admin_command_handled}", flush=True)
         if admin_command_handled:
+            return
+        if await handle_extended_suite(update, context):
             return
         # لا نسمح لمعالج الصوت بالتقاط أوامر الحماية حتى لو كان منفذ الأمر غير مشرف.
         protection_shape = _normalize_protection_command(update.message.text or "")
@@ -17910,6 +20397,49 @@ try:
                 await update.message.reply_text(" تم إرسال الرسالة للمستخدم.")
             except Exception as exc:
                 await update.message.reply_text("تعذر إرسال الرسالة الآن. تحقق من أن المستخدم لم يحظر البوت، ثم حاول مرة أخرى.")
+            return
+
+        if uid in waiting_for_google_ai_config:
+            waiting_for_google_ai_config.pop(uid, None)
+            message_deleted = False
+            try:
+                await update.message.delete()
+                message_deleted = True
+            except Exception:
+                pass
+            if uid != OWNER_ID or update.effective_chat.type != "private":
+                await update.message.reply_text(
+                    "إعداد Google AI متاح للمالك من المحادثة الخاصة فقط."
+                )
+                return
+            if text.startswith("/"):
+                await update.message.reply_text("تم إلغاء إدخال مفتاح Google AI.")
+                return
+            api_key = google_images.normalize_api_key(text)
+            if not google_ai_api_key_is_valid(api_key):
+                waiting_for_google_ai_config[uid] = True
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text="مفتاح Google AI غير صالح. أرسل مفتاحًا من 20 إلى 200 خانة بدون مسافات.",
+                )
+                return
+            GOOGLE_AI_API_KEY_CONFIG = api_key
+            _register_google_ai_secret(api_key)
+            save_data()
+            result_text = "تم حفظ مفتاح Google AI بنجاح. لن يعرض البوت قيمته."
+            if not message_deleted:
+                result_text += "\nتعذر حذف رسالة الإدخال تلقائيًا؛ احذفها يدويًا من سجل المحادثة."
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=result_text,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        "إعداد Google AI",
+                        callback_data="owner_google_ai_settings",
+                        style="primary",
+                    )]
+                ]),
+            )
             return
 
         if uid in waiting_for_voice_api_config:
@@ -18757,7 +21287,11 @@ try:
                 return
 
         # الردود السريعة
-        if text and not text.startswith("/"):
+        if (
+            text
+            and not text.startswith("/")
+            and _advanced_chat_settings(update.effective_chat.id).get("bot_replies_enabled", True)
+        ):
             for kw, rd in quick_replies.items():
                 if text.lower() == kw.lower():
                     kb = []
@@ -18833,6 +21367,32 @@ try:
             except:
                 pass
 
+    async def suite_maintenance_loop(app):
+        last_runs = {}
+        while True:
+            await asyncio.sleep(30)
+            try:
+                now = datetime.now(timezone.utc)
+                current_time = now.strftime("%H:%M")
+                today = now.date().isoformat()
+                for chat_key, settings in list(advanced_settings.items()):
+                    if not isinstance(settings, dict):
+                        continue
+                    if not settings.get("auto_clean_time_enabled", False):
+                        continue
+                    if settings.get("auto_clean_time", "03:00") != current_time:
+                        continue
+                    if last_runs.get(chat_key) == today or chat_key not in chat_settings:
+                        continue
+                    last_runs[chat_key] = today
+                    await _delete_recent_messages(
+                        int(chat_key),
+                        int(settings.get("auto_clean_count", 10) or 10),
+                        context=app,
+                    )
+            except Exception as loop_exc:
+                print(f"[SUITE_CLEANUP] {type(loop_exc).__name__}: {loop_exc!r}", flush=True)
+
     # ══════════════════════════════════════════════════════
     async def _auto_join_existing_admin_chats(bot):
         if not assistant_accounts or not voice_player.started:
@@ -18891,6 +21451,7 @@ try:
         asyncio.create_task(channel_security_monitor(app.bot))
         asyncio.create_task(price_updater())
         asyncio.create_task(autosaver())
+        asyncio.create_task(suite_maintenance_loop(app))
 
     # ══════════════════════════════════════════════════════
     # تشغيل البوت
@@ -19046,6 +21607,14 @@ try:
                 recent_group_messages[int(live_chat.id)].append(
                     int(live_msg.message_id)
                 )
+                live_text = live_msg.text or live_msg.caption or ""
+                recent_group_message_details[int(live_chat.id)].append({
+                    "id": int(live_msg.message_id),
+                    "kind": _content_kind(live_msg),
+                    "edited": bool(update.edited_message),
+                    "has_link": _message_contains_link(live_msg, live_text),
+                    "has_username": bool(re.search(r"@[A-Za-z0-9_]{4,}", live_text)),
+                })
 
         async def timing_tail(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
@@ -19084,6 +21653,26 @@ try:
         app.add_handler(CommandHandler("help", help_command))
         app.add_handler(CommandHandler("m", owner_menu_command))
         app.add_handler(CallbackQueryHandler(button_handler))
+        async def edited_messages_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            msg = update.edited_message
+            chat = update.effective_chat
+            if not msg or not chat or chat.type not in ("group", "supergroup"):
+                return
+            if active_settings_chat != chat.id:
+                activate_chat_settings(chat.id)
+            if not protection_settings.get("edits"):
+                return
+            user = update.effective_user
+            if user and (user.is_bot or user.id == OWNER_ID or user.id in admins_list):
+                return
+            if user and await _is_protection_admin(chat.id, user.id, context):
+                return
+            try:
+                await msg.delete()
+                print(f"[EDITS] تم حذف رسالة معدلة chat={chat.id} user={getattr(user, 'id', None)}", flush=True)
+            except Exception:
+                pass
+        app.add_handler(TypeHandler(Update, edited_messages_guard), group=-3)
         app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_member_msg))
         app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, handle_left_member_msg))
         app.add_handler(ChatMemberHandler(handle_new_member_status, ChatMemberHandler.CHAT_MEMBER))
