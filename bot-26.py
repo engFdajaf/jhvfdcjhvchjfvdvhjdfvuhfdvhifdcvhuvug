@@ -124,10 +124,18 @@ class _SecretRedactingStream:
     def __init__(self, stream, secret):
         self._stream = stream
         self._secret = secret
+        self._additional_secrets = set()
+
+    def add_secret(self, secret):
+        if secret:
+            self._additional_secrets.add(str(secret))
 
     def write(self, text):
-        if self._secret and isinstance(text, str):
-            text = text.replace(self._secret, "[REDACTED_TELEGRAM_TOKEN]")
+        if isinstance(text, str):
+            if self._secret:
+                text = text.replace(self._secret, "[REDACTED_TELEGRAM_TOKEN]")
+            for secret in list(self._additional_secrets):
+                text = text.replace(secret, "[REDACTED]")
         return self._stream.write(text)
 
     def __getattr__(self, name):
@@ -161,6 +169,7 @@ from replies_system import (
 )
 import advanced_systems as advanced
 import suite_extras as suite_extras
+import google_ai_images as google_images
 
 _original_callback_edit_message_text = CallbackQuery.edit_message_text
 
@@ -298,6 +307,8 @@ try:
     waiting_for_assistant = {}
     waiting_for_voice_api_config = {}
     waiting_for_voice_api_test = set()
+    waiting_for_google_ai_config = {}
+    google_ai_generation_last = {}
     assistant_login_states = {}
     waiting_for_user_message = {}
     waiting_for_cookie_upload = {}  # uid -> youtube / fragment
@@ -646,6 +657,31 @@ try:
         if not voice_api_hash_is_valid(api_hash):
             return "API Hash يجب أن يتكون من 32 خانة سداسية عشرية."
         return ""
+
+    GOOGLE_AI_API_KEY_DEFAULT = (
+        os.getenv("GOOGLE_AI_API_KEY", "") or os.getenv("GEMINI_API_KEY", "")
+    ).strip()
+    GOOGLE_AI_API_KEY_CONFIG = ""
+    GOOGLE_AI_IMAGE_MODEL = google_images.normalize_model(
+        os.getenv("GOOGLE_AI_IMAGE_MODEL", google_images.DEFAULT_MODEL)
+    )
+
+    def get_google_ai_credentials():
+        return GOOGLE_AI_API_KEY_CONFIG or GOOGLE_AI_API_KEY_DEFAULT, GOOGLE_AI_IMAGE_MODEL
+
+    def google_ai_api_key_is_valid(value):
+        return google_images.api_key_is_valid(value)
+
+    def _register_google_ai_secret(value):
+        api_key = google_images.normalize_api_key(value)
+        if not api_key:
+            return
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(sys, stream_name)
+            if isinstance(stream, _SecretRedactingStream):
+                stream.add_secret(api_key)
+
+    _register_google_ai_secret(GOOGLE_AI_API_KEY_DEFAULT)
 
     _BOT_DIR = os.path.dirname(os.path.abspath(__file__))
     YT_COOKIES_PATH = os.path.join(_BOT_DIR, "cookies.txt")
@@ -4696,6 +4732,7 @@ try:
                 "active_assistant": active_assistant,
                 "voice_api_id": VOICE_API_ID_CONFIG,
                 "voice_api_hash": VOICE_API_HASH_CONFIG,
+                "google_ai_api_key": GOOGLE_AI_API_KEY_CONFIG,
                 "owner_banned_users": {str(k): v for k, v in owner_banned_users.items()},
                 "profanity_warning_counts": {
                     f"{chat_id}:{user_id}": int(count)
@@ -4758,7 +4795,7 @@ try:
     def load_data():
         global flash_threshold, flash_window_seconds, active_assistant
         global channel_security_config_version
-        global VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG
+        global VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG, GOOGLE_AI_API_KEY_CONFIG
         if not os.path.exists(DATA_FILE):
             return
         try:
@@ -4960,6 +4997,10 @@ try:
                 VOICE_API_ID_CONFIG = int(saved_voice_api_id)
             if re.fullmatch(r"[0-9a-fA-F]{32}", saved_voice_api_hash):
                 VOICE_API_HASH_CONFIG = saved_voice_api_hash
+            saved_google_ai_key = str(data.get("google_ai_api_key", "")).strip()
+            if google_ai_api_key_is_valid(saved_google_ai_key):
+                GOOGLE_AI_API_KEY_CONFIG = saved_google_ai_key
+                _register_google_ai_secret(saved_google_ai_key)
             owner_banned_users.update({int(k): v for k, v in data.get("owner_banned_users", {}).items()})
             chat_member_registry.clear()
             raw_member_registry = data.get("chat_member_registry", {})
@@ -8001,6 +8042,117 @@ try:
             return True
         return False
 
+    async def _download_google_ai_input_image(msg, context):
+        replied = msg.reply_to_message
+        if not replied or not replied.photo:
+            return None
+        photo = replied.photo[-1]
+        telegram_file = await context.bot.get_file(photo.file_id)
+        if hasattr(telegram_file, "download_as_bytearray"):
+            data = await telegram_file.download_as_bytearray()
+            return bytes(data), "image/jpeg"
+        import os
+        import tempfile
+        handle, path = tempfile.mkstemp(suffix=".jpg")
+        os.close(handle)
+        try:
+            await telegram_file.download_to_drive(custom_path=path)
+            with open(path, "rb") as image_file:
+                return image_file.read(), "image/jpeg"
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    async def handle_google_ai_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+        msg = update.message
+        if not msg:
+            return False
+        raw = (msg.text or "").strip()
+        if not raw:
+            return False
+        image_match = re.fullmatch(
+            r"(?:صوره/فلم|صوره|صورة|ارسم|ممز)(?:\s+([\s\S]+))?",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        remix_match = re.fullmatch(r"ريمكس(?:\s+([\s\S]+))?", raw, flags=re.IGNORECASE)
+        if not image_match and not remix_match:
+            return False
+        is_remix = remix_match is not None
+        prompt = ((remix_match if is_remix else image_match).group(1) or "").strip()
+        input_image = None
+        if is_remix:
+            if not msg.reply_to_message or not msg.reply_to_message.photo:
+                await msg.reply_text("رد على صورة وأكتب التعديل بعد ريمكس، مثال: ريمكس اجعل الخلفية زرقاء.")
+                return True
+            if not prompt:
+                prompt = "عدّل هذه الصورة مع الحفاظ على الموضوع والأسلوب."
+            try:
+                input_image = await _download_google_ai_input_image(msg, context)
+            except Exception as download_exc:
+                print(f"[GOOGLE_AI] input download failed: {type(download_exc).__name__}", flush=True)
+                await msg.reply_text("تعذر تحميل الصورة المودع بها؛ حاول مرة أخرى.")
+                return True
+            if input_image and len(input_image[0]) > 15 * 1024 * 1024:
+                await msg.reply_text("حجم الصورة كبير؛ الحد الأقصى 15 ميجابايت.")
+                return True
+        else:
+            if not prompt:
+                await msg.reply_text("اكتب وصف الصورة بعد الأمر، مثال: صوره/فلم مدينة ليلية.")
+                return True
+            if raw.startswith("ممز"):
+                prompt = f"Create a funny meme with readable Arabic text: {prompt}"
+            elif raw.startswith("صوره/فلم"):
+                prompt = f"Create a cinematic film still: {prompt}"
+
+        api_key, model = get_google_ai_credentials()
+        if not api_key:
+            await msg.reply_text("أضف مفتاح Google AI أولًا من /m ثم إعداد Google AI.")
+            return True
+        if not google_ai_api_key_is_valid(api_key):
+            await msg.reply_text("مفتاح Google AI غير صالح؛ حدّثه من لوحة المالك.")
+            return True
+        user_id = update.effective_user.id
+        now = time.monotonic()
+        last_generation = float(google_ai_generation_last.get(user_id, 0.0))
+        if now - last_generation < 30:
+            remaining = max(1, int(30 - (now - last_generation) + 1))
+            await msg.reply_text(f"توليد الصور متاح مرة كل 30 ثانية؛ انتظر {remaining} ثانية.")
+            return True
+        google_ai_generation_last[user_id] = now
+        status = await msg.reply_text("جاري توليد الصورة عبر Google AI...")
+        try:
+            images = await asyncio.to_thread(
+                google_images.generate_image,
+                api_key,
+                prompt,
+                model=model,
+                input_image=input_image,
+                timeout=90,
+            )
+            import io
+            image = images[0]
+            photo = io.BytesIO(image["data"])
+            photo.name = f"google-ai.{google_images.image_extension(image['mime_type'])}"
+            await context.bot.send_photo(
+                chat_id=msg.chat.id,
+                photo=photo,
+                caption="✦ تم توليد الصورة عبر Google AI ✦",
+                reply_to_message_id=msg.message_id,
+            )
+            try:
+                await status.delete()
+            except Exception:
+                await status.edit_text("تم إرسال الصورة ✅")
+        except google_images.GoogleAIError as exc:
+            await status.edit_text(f"تعذر توليد الصورة: {exc}")
+        except Exception as generation_exc:
+            print(f"[GOOGLE_AI] generation failed: {type(generation_exc).__name__}", flush=True)
+            await status.edit_text("تعذر توليد الصورة الآن؛ حاول بعد قليل.")
+        return True
+
     async def handle_suite_extras(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
         msg = update.message
         chat = update.effective_chat
@@ -8041,7 +8193,7 @@ try:
                 "المالك", "اعدادات المالك", "اوامر السورس", "قائمة الاوامر", "اوامر البوت",
             }
             creation_command = re.match(r"(?:شعر|راب|غنيلي)\s+", command)
-            media_command = re.match(r"(?:صوره/فلم|ريمكس|متحركه|ميمز|فيديو)(?:\s+|$)", command)
+            media_command = re.match(r"(?:صوره/فلم|صوره|صورة|ارسم|ريمكس|متحركه|ميمز|فيديو)(?:\s+|$)", command)
             if command not in private_commands and not creation_command and not media_command:
                 return False
             if uid != OWNER_ID and uid not in admins_list and not await is_user_subscribed(context, uid):
@@ -8664,15 +8816,18 @@ try:
                 )
             return True
 
-        media_match = re.fullmatch(
-            r"(صوره/فلم|ريمكس|متحركه|ميمز|فيديو)(?:\s+([\s\S]+))?", raw
+        if await handle_google_ai_media(update, context):
+            return True
+
+        unsupported_media_match = re.fullmatch(
+            r"(متحركه|فيديو)(?:\s+([\s\S]+))?", raw
         )
-        if media_match and (
-            media_match.group(1) != "فيديو" or media_match.group(2)
+        if unsupported_media_match and (
+            unsupported_media_match.group(1) != "فيديو" or unsupported_media_match.group(2)
         ):
             await msg.reply_text(
-                "هذا الأمر يحتاج مزود توليد أو تعديل وسائط خارجي؛ لم أضف نتيجة وهمية. "
-                "يمكن تفعيله بعد اختيار مزود الصور/الفيديو."
+                "توليد الفيديو والصور المتحركة يحتاج مزود وسائط مخصص؛ "
+                "Google AI المستخدم هنا لتوليد الصور وتعديلها فقط."
             )
             return True
 
@@ -12464,6 +12619,7 @@ try:
             [InlineKeyboardButton(" المستخدمون", callback_data="owner_users", style="primary"),
              InlineKeyboardButton(" الحسابات المساعدة", callback_data="owner_assistants", style="success")],
             [InlineKeyboardButton("إعداد Telegram API", callback_data="owner_voice_api_settings", style="primary")],
+            [InlineKeyboardButton("إعداد Google AI", callback_data="owner_google_ai_settings", style="primary")],
             [InlineKeyboardButton("الاشتراك الاجباري", callback_data="owner_force_sub", style="success")],
             [InlineKeyboardButton(" Cookies YouTube", callback_data="owner_cookie_youtube", style="primary"),
              InlineKeyboardButton(" Cookies Fragment", callback_data="owner_cookie_fragment", style="success")],
@@ -12534,6 +12690,40 @@ try:
             "أرسل القيم من المحادثة الخاصة مع البوت. لن يعرض البوت قيمة API Hash بعد حفظها.\n"
             "الاختبار الخارجي اختياري. بعد حفظ القيم بصيغة صحيحة، يمكن بدء ربط الحساب المساعد مباشرة، وسيتم الاتصال الفعلي عند تسجيل دخوله.",
             reply_markup=owner_voice_api_keyboard(),
+            parse_mode="HTML",
+        )
+
+    def owner_google_ai_keyboard():
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("تعيين مفتاح Google AI", callback_data="owner_google_ai_key", style="primary")],
+            [InlineKeyboardButton("مسح المفتاح المحفوظ", callback_data="owner_google_ai_clear", style="danger")],
+            [back_btn("owner_control_nav", "رجوع للوحة المالك")],
+        ])
+
+    async def render_owner_google_ai_settings(update, context):
+        api_key, model = get_google_ai_credentials()
+        if not api_key:
+            key_status = "غير محدد"
+        elif google_ai_api_key_is_valid(api_key):
+            key_status = "محفوظ — لن يظهر قيمته"
+        else:
+            key_status = "الصيغة غير صالحة"
+        source = (
+            "لوحة المالك"
+            if GOOGLE_AI_API_KEY_CONFIG
+            else "متغيرات البيئة"
+            if GOOGLE_AI_API_KEY_DEFAULT
+            else "لا يوجد إعداد"
+        )
+        await update.callback_query.edit_message_text(
+            "<b>إعداد Google AI لتوليد الصور</b>\n\n"
+            f"الموديل: <code>{html.escape(model)}</code>\n"
+            f"المفتاح: <b>{key_status}</b>\n"
+            f"المصدر: <b>{source}</b>\n\n"
+            "أرسل مفتاح Google AI Studio من المحادثة الخاصة. "
+            "سيحذف البوت رسالة الإدخال بعد استلامها ولن يعرض المفتاح في اللوحة أو السجلات. "
+            "التحقق من الصيغة محلي فقط؛ توليد الصورة الفعلي يتم عند طلبها.",
+            reply_markup=owner_google_ai_keyboard(),
             parse_mode="HTML",
         )
 
@@ -13840,6 +14030,7 @@ try:
                 )
                 return
             waiting_for_voice_api_test.discard(user_id)
+            waiting_for_google_ai_config.pop(user_id, None)
             if data == "owner_control_nav":
                 await render_owner_control(update, context)
                 return
@@ -13849,6 +14040,33 @@ try:
             if data == "owner_voice_api_settings":
                 waiting_for_voice_api_config.pop(user_id, None)
                 await render_owner_voice_api_settings(update, context)
+                return
+            if data == "owner_google_ai_settings":
+                waiting_for_google_ai_config.pop(user_id, None)
+                await render_owner_google_ai_settings(update, context)
+                return
+            if data == "owner_google_ai_key":
+                if update.effective_chat.type != "private":
+                    await query.answer(
+                        "افتح المحادثة الخاصة مع البوت لإرسال مفتاح Google AI بأمان.",
+                        show_alert=True,
+                    )
+                    return
+                waiting_for_google_ai_config[user_id] = True
+                await query.edit_message_text(
+                    "أرسل مفتاح Google AI Studio في هذه المحادثة الخاصة. "
+                    "سيحذف البوت رسالتك بعد استلامها ولن يعرض المفتاح لاحقًا.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [back_btn("owner_google_ai_settings", "إلغاء")]
+                    ]),
+                )
+                return
+            if data == "owner_google_ai_clear":
+                global GOOGLE_AI_API_KEY_CONFIG
+                GOOGLE_AI_API_KEY_CONFIG = ""
+                save_data()
+                await query.answer("تم مسح مفتاح Google AI المحفوظ.")
+                await render_owner_google_ai_settings(update, context)
                 return
             if data in ("owner_voice_api_id", "owner_voice_api_hash"):
                 if update.effective_chat.type != "private":
@@ -19437,7 +19655,7 @@ try:
     # ══════════════════════════════════════════════════════
 
     async def search_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        global active_assistant, VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG, VOICE_API_CREDENTIALS_TESTED
+        global active_assistant, VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG, VOICE_API_CREDENTIALS_TESTED, GOOGLE_AI_API_KEY_CONFIG
         if not update.message:
             return
         update_id = getattr(update, "update_id", None)
@@ -19447,7 +19665,20 @@ try:
                 print(f"[DEDUP] تجاهلت تحديثًا مكررًا: {update_id}", flush=True)
                 return
             _processed_message_update_ids.add(update_id)
-            print(f"[FLOW] pass chat={update.effective_chat.id} user={update.effective_user.id} text={(update.message.text or update.message.caption or '')[:40]!r}", flush=True)
+            flow_user_id = getattr(update.effective_user, "id", None)
+            sensitive_flow = (
+                flow_user_id in waiting_for_google_ai_config
+                or flow_user_id in waiting_for_voice_api_config
+                or flow_user_id in waiting_for_voice_api_test
+                or flow_user_id in waiting_for_cookie_upload
+                or flow_user_id in assistant_login_states
+            )
+            flow_log_text = (
+                "[redacted]"
+                if sensitive_flow
+                else (update.message.text or update.message.caption or "")[:40]
+            )
+            print(f"[FLOW] pass chat={update.effective_chat.id} user={update.effective_user.id} text={flow_log_text!r}", flush=True)
             _processed_message_update_order.append(update_id)
             while len(_processed_message_update_ids) > len(_processed_message_update_order):
                 _processed_message_update_ids.discard(_processed_message_update_order.popleft())
@@ -19736,6 +19967,49 @@ try:
                 await update.message.reply_text(" تم إرسال الرسالة للمستخدم.")
             except Exception as exc:
                 await update.message.reply_text("تعذر إرسال الرسالة الآن. تحقق من أن المستخدم لم يحظر البوت، ثم حاول مرة أخرى.")
+            return
+
+        if uid in waiting_for_google_ai_config:
+            waiting_for_google_ai_config.pop(uid, None)
+            message_deleted = False
+            try:
+                await update.message.delete()
+                message_deleted = True
+            except Exception:
+                pass
+            if uid != OWNER_ID or update.effective_chat.type != "private":
+                await update.message.reply_text(
+                    "إعداد Google AI متاح للمالك من المحادثة الخاصة فقط."
+                )
+                return
+            if text.startswith("/"):
+                await update.message.reply_text("تم إلغاء إدخال مفتاح Google AI.")
+                return
+            api_key = google_images.normalize_api_key(text)
+            if not google_ai_api_key_is_valid(api_key):
+                waiting_for_google_ai_config[uid] = True
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text="مفتاح Google AI غير صالح. أرسل مفتاحًا من 20 إلى 200 خانة بدون مسافات.",
+                )
+                return
+            GOOGLE_AI_API_KEY_CONFIG = api_key
+            _register_google_ai_secret(api_key)
+            save_data()
+            result_text = "تم حفظ مفتاح Google AI بنجاح. لن يعرض البوت قيمته."
+            if not message_deleted:
+                result_text += "\nتعذر حذف رسالة الإدخال تلقائيًا؛ احذفها يدويًا من سجل المحادثة."
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=result_text,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        "إعداد Google AI",
+                        callback_data="owner_google_ai_settings",
+                        style="primary",
+                    )]
+                ]),
+            )
             return
 
         if uid in waiting_for_voice_api_config:

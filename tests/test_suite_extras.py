@@ -10,7 +10,8 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("✦ قائمة الأوامر ✦", text)
         self.assertIn("❨ اوامر السوبر ❩", text)
         self.assertIn("⌯ فحص @username ↢", text)
-        self.assertIn("مزود وسائط خارجي", text)
+        self.assertIn("Google AI", text)
+        self.assertIn("مزود فيديو", text)
 
     def test_maintenance_catalog(self):
         self.assertIn("اوامر الصيانة", extras.maintenance_help_text())
