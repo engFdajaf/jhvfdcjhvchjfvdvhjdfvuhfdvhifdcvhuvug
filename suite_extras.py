@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import re
 import unicodedata
+from urllib.parse import urlparse
 
 import advanced_systems as advanced
 
@@ -53,6 +54,9 @@ def suite_help_text():
             ("مسح الاوامر المضافه", "تصفير أوامر الجروب"),
             ("ترتيب الاوامر / تحريك امر <اسم> <رقم>", "ترتيب الأوامر المضافة"),
             ("اضف نقاط <عضو> <عدد> / حذف نقاط <عضو> <عدد>", "إدارة رصيد Mo Coin للمشرفين"),
+            ("انشاء رابط الجروب / وضع رابط <url>", "إنشاء أو حفظ رابط الجروب"),
+            ("تفعيل/تعطيل رابط الجروب / مسح رابط الجروب / الرابط", "إدارة رابط الجروب بدون تعارض حماية الروابط"),
+            ("القوانين / وضع قوانين <سطر|سطر> / مسح القوانين", "عرض وإدارة قوانين الجروب"),
             ("المالك", "معرف المالك وإعداداته الآمنة"),
         ]),
         _section("ادارة الانذارات", [
@@ -67,6 +71,7 @@ def suite_help_text():
         ]),
         _section("ضبط المالك", [
             ("المالك / اعدادات المالك", "عرض المالك بدون نقل صلاحيات"),
+            ("كليشة المالك / تغيير كليشة المالك <نص>", "اسم عرض للمالك فقط، لا يغير الملكية"),
             ("تعيين المالك", "يُضبط بأمان من متغير بيئة البوت"),
         ]),
         _section("استخدام العضو", [
@@ -76,6 +81,7 @@ def suite_help_text():
             ("صوره/فلم / ممز", "توليد عبر Google AI بعد إضافة المفتاح"),
             ("ريمكس بالرد على صورة", "تعديل عبر Google AI"),
             ("متحركه / فيديو", "تحتاج مزود فيديو خارجي"),
+            ("اوامر التسليه", "دليل الألعاب والأرصدة الموجودة"),
         ]),
         _section("اوامر التنظيف", [
             ("تنظيف <عدد> / مسح <عدد>", "مسح رسائل حديثة"),
@@ -110,6 +116,8 @@ def suite_help_text():
         ]),
         _section("اوامر خدمية", [
             ("يوت <اسم أو رابط> / فيد <اسم أو رابط>", " YouTube والصوت"),
+            ("تفعيل/تعطيل اليوتيوب", "تشغيل أو إيقاف أوامر YouTube في الجروب"),
+            ("اعدادات الميوزك / الاشتراك", "عرض حالة الصوت وقنوات الاشتراك"),
             ("تفعيل/تعطيل قبول الطلبات", "إعداد طلبات الانضمام"),
             ("اعدادات الطلبات", "عرض وضع الطلبات"),
         ]),
@@ -137,6 +145,20 @@ def maintenance_help_text():
             ("تفعيل/تعطيل المسح التلقائي", "إعداد المسح"),
             ("تفعيل/تعطيل الوضع الليلي", "إعداد الوضع الليلي"),
             ("اوامر التنظيف", "عرض هذه القائمة"),
+        ]),
+    ])
+
+
+def entertainment_help_text():
+    return "\n\n".join([
+        "✦ اوامر التسليه ✦",
+        _section("الألعاب والأرصدة", [
+            ("اعلام / دول / علم", "مسابقة أعلام الدول"),
+            ("حظ <عدد> / الحظ <عدد>", "لعبة الحظ بـ Mo Coin"),
+            ("زرف", "لعبة الزرف المتاحة"),
+            ("استثمار <عدد> / استثمر <عدد>", "استثمار رصيد Mo Coin"),
+            ("فلوسي / رصيدي", "عرض رصيد Mo Coin"),
+            ("حسابي / انشاء حساب بنكي", "الحساب البنكي المحلي"),
         ]),
     ])
 
@@ -283,3 +305,92 @@ def sort_commands(bucket):
     bucket.clear()
     bucket.update(items)
     return True
+
+
+def normalize_group_link(value):
+    text = str(value or "").strip()
+    if (
+        not text
+        or len(text) > 2000
+        or any(char.isspace() or ord(char) < 32 for char in text)
+    ):
+        return None
+    if text.startswith("@"):
+        username = text[1:]
+        if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+            return None
+        return f"https://t.me/{username}"
+    if text.startswith("t.me/"):
+        text = "https://" + text
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or not parsed.path.strip("/")
+    ):
+        return None
+    return text
+
+
+def parse_rules_payload(value):
+    text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    parts = re.split(r"\||\n+", text)
+    rules = [" ".join(part.split()) for part in parts if part.strip()]
+    if (
+        not rules
+        or len(rules) > 20
+        or any(len(rule) > 300 for rule in rules)
+        or sum(len(rule) for rule in rules) > 3900
+    ):
+        return None
+    return rules
+
+
+def format_rules(rules):
+    clean = [
+        " ".join(str(rule).split())[:300]
+        for rule in (rules or [])
+        if str(rule).strip()
+    ]
+    if not clean:
+        return "لا توجد قوانين مضافة حاليًا."
+    lines = [f"• {rule}" for rule in clean[:20]]
+    if len(clean) > 20:
+        lines.append(f"… وعدد الباقي {len(clean) - 20}")
+    return "\n".join(lines)
+
+
+def format_required_channels(channels):
+    clean = [channel for channel in (channels or []) if isinstance(channel, dict) and channel.get("chat")]
+    if not clean:
+        return "لا توجد قنوات اشتراك مضافة في هذه المجموعة."
+    lines = ["✦ قنوات الاشتراك ✦"]
+    for channel in clean[:20]:
+        name = str(channel.get("name") or channel.get("chat"))[:200]
+        link = str(channel.get("link") or "").strip()[:2000]
+        lines.append(f"⌯ {name} ↢ {link}" if link else f"⌯ {name}")
+    if len(clean) > 20:
+        lines.append(f"… وعدد الباقي {len(clean) - 20}")
+    return "\n".join(lines)
+
+
+def format_music_settings(youtube_enabled, player_started, assistant_count, api_configured):
+    return "\n".join([
+        "✦ اعدادات الميوزك ✦",
+        f"YouTube: {'مفعّل' if youtube_enabled else 'معطّل'}",
+        f"المشغل: {'متصل' if player_started else 'غير متصل'}",
+        f"الحسابات المساعدة: {int(assistant_count)}",
+        f"بيانات Telegram API: {'مكتملة' if api_configured else 'غير مكتملة'}",
+    ])
+
+
+def normalize_owner_display_name(value):
+    text = " ".join(str(value or "").split())
+    if not text or len(text) > 60 or any(ord(char) < 32 for char in text):
+        return None
+    return text

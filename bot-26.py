@@ -230,6 +230,7 @@ try:
         if _OWNER_ID_RAW.isdecimal() and int(_OWNER_ID_RAW) > 0
         else 0
     )
+    owner_display_name = "المالك"
     DEVELOPER_ID = OWNER_ID
     FIRE_EFFECT = "5104841245755180586"
     TON_API_URL = "https://tonapi.io/v2/accounts/"
@@ -392,6 +393,9 @@ try:
         "night_start": "22:00",
         "night_end": "06:00",
         "link_cleanup_limit": 50,
+        "youtube_enabled": True,
+        "group_link": "",
+        "group_link_enabled": False,
     }
 
     def _advanced_chat_settings(chat_id):
@@ -522,6 +526,10 @@ try:
                             clock = suite_extras.parse_clock(value)
                             if clock:
                                 clean_settings[key] = clock
+                        elif key == "group_link":
+                            link = suite_extras.normalize_group_link(value)
+                            if link:
+                                clean_settings[key] = link
                 if clean_settings:
                     advanced_settings[str(chat_id)] = clean_settings
 
@@ -2519,6 +2527,12 @@ try:
 
 
     async def _handle_youtube_video_request(update, context, msg, query: str, auto_stream: bool = False):
+        if not _advanced_chat_settings(msg.chat.id).get("youtube_enabled", True):
+            await context.bot.send_message(
+                chat_id=msg.chat.id,
+                text="أوامر YouTube معطلة في هذه المجموعة. استخدم تفعيل اليوتيوب لتشغيلها.",
+            )
+            return
         actor = update.effective_user or getattr(msg, "from_user", None)
         if actor is None and getattr(update, "channel_post", None) is not None:
             # Channel posts do not normally expose from_user. If the post has
@@ -4734,6 +4748,7 @@ try:
                 "voice_api_hash": VOICE_API_HASH_CONFIG,
                 "google_ai_api_key": GOOGLE_AI_API_KEY_CONFIG,
                 "owner_banned_users": {str(k): v for k, v in owner_banned_users.items()},
+                "owner_display_name": owner_display_name,
                 "profanity_warning_counts": {
                     f"{chat_id}:{user_id}": int(count)
                     for (chat_id, user_id), count in profanity_warning_counts.items()
@@ -4793,7 +4808,7 @@ try:
             print(f" خطأ في حفظ البيانات: {e}")
 
     def load_data():
-        global flash_threshold, flash_window_seconds, active_assistant
+        global flash_threshold, flash_window_seconds, active_assistant, owner_display_name
         global channel_security_config_version
         global VOICE_API_ID_CONFIG, VOICE_API_HASH_CONFIG, GOOGLE_AI_API_KEY_CONFIG
         if not os.path.exists(DATA_FILE):
@@ -4801,6 +4816,11 @@ try:
         try:
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            saved_owner_display_name = suite_extras.normalize_owner_display_name(
+                data.get("owner_display_name", "")
+            )
+            if saved_owner_display_name:
+                owner_display_name = saved_owner_display_name
             admins_list[:] = data.get("admins_list", [])
             users_list[:] = data.get("users_list", [])
             banned_users.update({int(k): v for k, v in data.get("banned_users", {}).items()})
@@ -8160,6 +8180,7 @@ try:
         return True
 
     async def handle_suite_extras(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+        global owner_display_name
         msg = update.message
         chat = update.effective_chat
         user = update.effective_user
@@ -8196,11 +8217,22 @@ try:
 
         if is_private:
             private_commands = {
-                "المالك", "اعدادات المالك", "اوامر السورس", "قائمة الاوامر", "قايمة الاوامر", "قايمه الاوامر", "اوامر البوت",
+                "المالك", "اعدادات المالك", "كليشة المالك", "كليشه المالك",
+                "تعيين المالك", "حذف المالك البديل",
+                "اوامر التسليه", "اوامر التسلية",
+                "اوامر السورس", "قائمة الاوامر", "قايمة الاوامر", "قايمه الاوامر", "اوامر البوت",
             }
             creation_command = re.match(r"(?:شعر|راب|غنيلي)\s+", command)
             media_command = re.match(r"(?:صوره/فلم|صوره|صورة|ارسم|ريمكس|متحركه|ميمز|فيديو)(?:\s+|$)", command)
-            if command not in private_commands and not creation_command and not media_command:
+            owner_cliche_command = re.match(
+                r"(?:تغيير|تعيين)\s+(?:كليشة|كليشه)\s+المالك(?:\s+|$)", command
+            )
+            if (
+                command not in private_commands
+                and not creation_command
+                and not media_command
+                and not owner_cliche_command
+            ):
                 return False
             if uid != OWNER_ID and uid not in admins_list and not await is_user_subscribed(context, uid):
                 return False
@@ -8214,16 +8246,48 @@ try:
         if command in {"اوامر الصيانة", "اوامر التنظيف"}:
             await msg.reply_text(suite_extras.maintenance_help_text())
             return True
+        if command in {"اوامر التسليه", "اوامر التسلية"}:
+            await msg.reply_text(suite_extras.entertainment_help_text())
+            return True
         if command in {"المالك", "اعدادات المالك"}:
             if not await _require_admin():
                 return True
             await msg.reply_text(
-                f"✦ اعدادات المالك ✦\nID: {OWNER_ID}\n"
+                f"✦ اعدادات المالك ✦\nID: {OWNER_ID}\nالكليشة: {owner_display_name}\n"
                 "نقل المالك أو حذف البديل لا يُنفذ عبر أمر جروب؛ "
                 "يُضبط المالك بأمان من متغير بيئة التشغيل."
             )
             return True
-        if command in {"تعيين المالك", "حذف المالك البديل", "تغيير كليشة المالك"}:
+        owner_cliche_match = re.fullmatch(
+            r"(?:تغيير|تعيين)\s+(?:كليشة|كليشه)\s+المالك(?:\s+([\s\S]+))?",
+            raw.lstrip("/"),
+        )
+        if owner_cliche_match:
+            if not is_owner:
+                await msg.reply_text("تغيير كليشة المالك متاح للمالك فقط.")
+                return True
+            payload = owner_cliche_match.group(1)
+            if not payload:
+                await msg.reply_text("الصيغة: تغيير كليشة المالك <نص العرض>")
+                return True
+            display_name = suite_extras.normalize_owner_display_name(payload)
+            if not display_name:
+                await msg.reply_text("كليشة المالك يجب أن تكون من 1 إلى 60 حرفًا.")
+                return True
+            owner_display_name = display_name
+            save_data()
+            await msg.reply_text("تم حفظ كليشة المالك للعروض فقط ✅")
+            return True
+        if command in {"كليشة المالك", "كليشه المالك"}:
+            if not is_owner:
+                await msg.reply_text("عرض كليشة المالك متاح للمالك فقط.")
+                return True
+            await msg.reply_text(
+                f"✦ كليشة المالك ✦\n{owner_display_name}\n"
+                "هذا اسم عرض فقط ولا يغير الملكية أو معرف تيليجرام."
+            )
+            return True
+        if command in {"تعيين المالك", "حذف المالك البديل"}:
             await msg.reply_text(
                 "إعداد المالك محمي ولا يمكن تغييره عبر أمر جروب. "
                 "استخدم متغير TELEGRAM_OWNER_ID عند التشغيل."
@@ -8231,6 +8295,180 @@ try:
             return True
 
         if is_group:
+            if command in {"القوانين", "قوانين الجروب", "قوانين المجموعه", "منشور القوانين"}:
+                await msg.reply_text(
+                    "✦ قوانين الجروب ✦\n"
+                    + suite_extras.format_rules(welcome_data.get("rules", []))
+                )
+                return True
+
+            rules_set_match = re.fullmatch(
+                r"(?:وضع|تعيين|تغيير)\s+(?:قوانين|القوانين)(?:\s+([\s\S]+))?",
+                raw.lstrip("/"),
+            )
+            if rules_set_match:
+                if not await _require_admin():
+                    return True
+                payload = rules_set_match.group(1)
+                replied = msg.reply_to_message
+                if not payload and replied:
+                    payload = replied.text or replied.caption or ""
+                rules = suite_extras.parse_rules_payload(payload or "")
+                if rules is None:
+                    await msg.reply_text(
+                        "الصيغة: وضع قوانين <سطر|سطر> أو رد على رسالة تحتوي القوانين. "
+                        "الحد 20 قانونًا و300 حرف لكل قانون."
+                    )
+                    return True
+                welcome_data["rules"] = rules
+                save_data()
+                await msg.reply_text(f"تم حفظ {len(rules)} قانونًا في الجروب ✅")
+                return True
+            if command in {"مسح القوانين", "حذف القوانين", "مسح قوانين الجروب"}:
+                if not await _require_admin():
+                    return True
+                welcome_data["rules"] = []
+                save_data()
+                await msg.reply_text("تم مسح قوانين الجروب.")
+                return True
+
+            youtube_commands = {
+                "تفعيل اليوتيوب": True,
+                "تفعيل يوتيوب": True,
+                "تشغيل اليوتيوب": True,
+                "تعطيل اليوتيوب": False,
+                "تعطيل يوتيوب": False,
+                "ايقاف اليوتيوب": False,
+                "إيقاف اليوتيوب": False,
+            }
+            if command in youtube_commands:
+                if not await _require_admin():
+                    return True
+                enabled = youtube_commands[command]
+                _advanced_chat_settings(chat.id)["youtube_enabled"] = enabled
+                save_data()
+                await msg.reply_text(
+                    f"أوامر YouTube {'مفعّلة' if enabled else 'معطّلة'} في هذه المجموعة ✅"
+                )
+                return True
+            if command in {"اعدادات الميوزك", "اعدادات الموسيقى", "اعدادات الصوت"}:
+                if not await _require_admin():
+                    return True
+                api_id, api_hash = get_voice_api_credentials()
+                await msg.reply_text(
+                    suite_extras.format_music_settings(
+                        _advanced_chat_settings(chat.id).get("youtube_enabled", True),
+                        bool(getattr(voice_player, "started", False)),
+                        len(assistant_accounts or {}),
+                        bool(api_id and api_hash),
+                    )
+                )
+                return True
+            if command in {
+                "الاشتراك", "قنوات الاشتراك", "قنوات الاشتراك الاجباري",
+                "قنوات الاشتراك الإجباري", "اشتراك اجباري",
+            }:
+                if not await _require_admin():
+                    return True
+                await msg.reply_text(
+                    suite_extras.format_required_channels(_chat_required_channels(chat.id))
+                )
+                return True
+
+            if command in {
+                "انشاء رابط", "إنشاء رابط", "انشاء رابط الجروب", "إنشاء رابط الجروب",
+            }:
+                if not await _require_admin():
+                    return True
+                try:
+                    invite = await context.bot.create_chat_invite_link(
+                        chat.id, name="SoUrce NaVa"
+                    )
+                    invite_link = getattr(invite, "invite_link", "")
+                    if not invite_link and isinstance(invite, dict):
+                        invite_link = invite.get("invite_link", "")
+                except Exception as exc:
+                    print(
+                        f"[GROUP_LINK] create failed chat={chat.id}: {type(exc).__name__}",
+                        flush=True,
+                    )
+                    await msg.reply_text(
+                        "تعذر إنشاء رابط دعوة. تأكد أن البوت مشرف ولديه صلاحية دعوة الأعضاء."
+                    )
+                    return True
+                link = suite_extras.normalize_group_link(invite_link)
+                if not link:
+                    await msg.reply_text("تعذر إنشاء رابط صالح من تيليجرام.")
+                    return True
+                settings = _advanced_chat_settings(chat.id)
+                settings["group_link"] = link
+                settings["group_link_enabled"] = True
+                save_data()
+                await msg.reply_text(f"تم إنشاء رابط الجروب وتفعليه ✅\n{link}")
+                return True
+
+            group_link_set_match = re.fullmatch(
+                r"(?:وضع|تعيين|تغيير)\s+(?:رابط|الرابط)(?:\s+الجروب)?(?:\s+([\s\S]+))?",
+                raw.lstrip("/"),
+            )
+            if group_link_set_match:
+                if not await _require_admin():
+                    return True
+                payload = group_link_set_match.group(1)
+                replied = msg.reply_to_message
+                if not payload and replied:
+                    payload = replied.text or replied.caption or ""
+                link = suite_extras.normalize_group_link(payload or "")
+                if not link:
+                    await msg.reply_text(
+                        "الصيغة: وضع رابط الجروب <رابط> أو @username، أو رد على رسالة تحتوي الرابط."
+                    )
+                    return True
+                _advanced_chat_settings(chat.id)["group_link"] = link
+                save_data()
+                await msg.reply_text(
+                    "تم حفظ رابط الجروب. استخدم تفعيل رابط الجروب لإظهاره."
+                )
+                return True
+            if command in {
+                "تفعيل رابط الجروب", "تعطيل رابط الجروب",
+                "تفعيل رابط المجموعه", "تعطيل رابط المجموعه",
+            }:
+                if not await _require_admin():
+                    return True
+                settings = _advanced_chat_settings(chat.id)
+                enabled = command.startswith("تفعيل")
+                if enabled and not settings.get("group_link"):
+                    await msg.reply_text("أضف رابط الجروب أولًا بأمر وضع رابط الجروب.")
+                    return True
+                settings["group_link_enabled"] = enabled
+                save_data()
+                await msg.reply_text(
+                    f"رابط الجروب {'مفعّل' if enabled else 'معطّل'} ✅"
+                )
+                return True
+            if command in {"مسح رابط الجروب", "حذف رابط الجروب", "مسح رابط المجموعه"}:
+                if not await _require_admin():
+                    return True
+                settings = _advanced_chat_settings(chat.id)
+                settings["group_link"] = ""
+                settings["group_link_enabled"] = False
+                save_data()
+                await msg.reply_text("تم مسح رابط الجروب وإيقافه.")
+                return True
+            if command in {"الرابط", "رابط الجروب", "رابط المجموعه"}:
+                if not await _require_admin():
+                    return True
+                settings = _advanced_chat_settings(chat.id)
+                link = settings.get("group_link", "")
+                if not link:
+                    await msg.reply_text("لا يوجد رابط جروب محفوظ في هذه المجموعة.")
+                else:
+                    await msg.reply_text(
+                        f"✦ رابط الجروب ✦\nالحالة: {'مفعّل' if settings.get('group_link_enabled') else 'معطّل'}\n{link}"
+                    )
+                return True
+
             points_command = suite_extras.parse_points_command(raw.lstrip("/"))
             if points_command:
                 if not await _require_admin():
@@ -19335,7 +19573,9 @@ try:
         link = f"https://t.me/{member.username}" if member.username else f"tg://user?id={member.id}"
         img = welcome_config.get("image_url") or "https://ik.imagekit.io/apkqvdjhg/IMG_20261008_021820_795.jpg"
         rules = welcome_config.get("rules", [])
-        rules_li = "".join(f"<li>{r}</li>\n" for r in rules)
+        rules_li = "".join(
+            f"<li>{html.escape(str(rule))}</li>\n" for rule in rules
+        ) or "<li>لا توجد قوانين مضافة حاليًا.</li>\n"
         btn_text = welcome_config.get("button_text", "𝖨𝗇𝖿𝗈𝗋𝗆𝖺𝗍𝗂𝗈𝗇 𝗈𝗋𝗀𝖺𝗇𝗂𝗓𝖺𝗍𝗂𝗈𝗇")
         btn_url  = welcome_config.get("button_url", "https://t.me/X_3GR_11")
         rich_html = (
@@ -19816,7 +20056,10 @@ try:
                 count = await context.bot.get_chat_member_count(msg.chat.id)
             except Exception:
                 count = "غير متاح"
-            await msg.reply_text(f"<b>{html.escape(str(msg.chat.title or 'المحادثة'))}</b>\nالايدي: <code>{msg.chat.id}</code>\nعدد الأعضاء: <b>{count}</b>", parse_mode="HTML")
+            settings = _advanced_chat_settings(msg.chat.id)
+            group_link = settings.get("group_link", "") if settings.get("group_link_enabled") else ""
+            link_line = f"\nرابط الجروب: {html.escape(str(group_link))}" if group_link else ""
+            await msg.reply_text(f"<b>{html.escape(str(msg.chat.title or 'المحادثة'))}</b>\nالايدي: <code>{msg.chat.id}</code>\nعدد الأعضاء: <b>{count}</b>{link_line}", parse_mode="HTML")
         elif action == "admins":
             admins = await context.bot.get_chat_administrators(msg.chat.id)
             await msg.reply_text("<b>المشرفون</b>\n\n" + "\n".join(f"• {_html_user_link(a.user)}" for a in admins), parse_mode="HTML")

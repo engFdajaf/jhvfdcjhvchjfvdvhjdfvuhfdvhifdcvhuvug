@@ -16,6 +16,14 @@ class CatalogTests(unittest.TestCase):
     def test_maintenance_catalog(self):
         self.assertIn("اوامر الصيانة", extras.maintenance_help_text())
 
+    def test_entertainment_catalog_only_lists_existing_games(self):
+        text = extras.entertainment_help_text()
+        self.assertIn("اوامر التسليه", text)
+        self.assertIn("اعلام", text)
+        self.assertIn("حظ", text)
+        self.assertIn("استثمار", text)
+        self.assertNotIn("توليد الفيديو", text)
+
 
 class ClockTests(unittest.TestCase):
     def test_parse_clock(self):
@@ -97,6 +105,70 @@ class CommandOrderTests(unittest.TestCase):
         self.assertTrue(extras.sort_commands(bucket))
         self.assertEqual(list(bucket), ["ا", "ب", "ج"])
         self.assertEqual(bucket["ا"]["value"], "1")
+
+
+class GroupSettingsHelperTests(unittest.TestCase):
+    def test_group_link_normalization(self):
+        self.assertEqual(
+            extras.normalize_group_link("@TestUser"),
+            "https://t.me/TestUser",
+        )
+        self.assertEqual(
+            extras.normalize_group_link("t.me/joinchat/abc"),
+            "https://t.me/joinchat/abc",
+        )
+        self.assertEqual(
+            extras.normalize_group_link("https://t.me/+invite"),
+            "https://t.me/+invite",
+        )
+        self.assertIsNone(extras.normalize_group_link("javascript:alert(1)"))
+        self.assertIsNone(extras.normalize_group_link("https://t.me/"))
+        self.assertIsNone(extras.normalize_group_link("@ab"))
+        self.assertIsNone(extras.normalize_group_link("https://t.me/a b"))
+        self.assertIsNone(extras.normalize_group_link("https://[::1"))
+
+    def test_rules_payload_and_formatting(self):
+        self.assertEqual(
+            extras.parse_rules_payload(" الأولى \r\nالثانية|ثالثة "),
+            ["الأولى", "الثانية", "ثالثة"],
+        )
+        self.assertIsNone(extras.parse_rules_payload(""))
+        self.assertIsNone(extras.parse_rules_payload("x" * 301))
+        self.assertIsNone(extras.parse_rules_payload("|".join(["x"] * 21)))
+        formatted = extras.format_rules(["قانون", "<b>ثاني</b>"])
+        self.assertIn("• قانون", formatted)
+        self.assertIn("<b>ثاني</b>", formatted)
+        self.assertEqual(
+            extras.format_rules([]),
+            "لا توجد قوانين مضافة حاليًا.",
+        )
+
+    def test_required_channels_are_filtered_and_bounded(self):
+        text = extras.format_required_channels([
+            {"chat": "@one", "name": "قناة", "link": "https://t.me/one"},
+            {"name": "بدون معرف"},
+        ])
+        self.assertIn("قناة", text)
+        self.assertIn("https://t.me/one", text)
+        self.assertNotIn("بدون معرف", text)
+        self.assertIn(
+            "لا توجد قنوات اشتراك",
+            extras.format_required_channels([]),
+        )
+
+    def test_music_status_contains_only_safe_flags(self):
+        text = extras.format_music_settings(True, False, 2, True)
+        self.assertIn("YouTube: مفعّل", text)
+        self.assertIn("المشغل: غير متصل", text)
+        self.assertIn("الحسابات المساعدة: 2", text)
+        self.assertIn("بيانات Telegram API: مكتملة", text)
+        self.assertNotIn("hash", text.lower())
+
+    def test_owner_display_name_is_bounded_and_nonempty(self):
+        self.assertEqual(extras.normalize_owner_display_name("  المالك   الرئيسي  "), "المالك الرئيسي")
+        self.assertIsNone(extras.normalize_owner_display_name(""))
+        self.assertIsNone(extras.normalize_owner_display_name("x" * 61))
+        self.assertIsNone(extras.normalize_owner_display_name("bad\x00name"))
 
 
 if __name__ == "__main__":
