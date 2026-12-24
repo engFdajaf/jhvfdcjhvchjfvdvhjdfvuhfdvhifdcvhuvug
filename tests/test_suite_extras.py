@@ -48,5 +48,56 @@ class CreationTests(unittest.TestCase):
         self.assertIsNone(extras.content_kind("غير معروف"))
 
 
+class PointsCommandTests(unittest.TestCase):
+    def test_target_and_amount(self):
+        self.assertEqual(
+            extras.parse_points_command("اضف نقاط @user 125"),
+            ("اضف", "@user", 125),
+        )
+        self.assertEqual(
+            extras.parse_points_command("حذف نقاط ٥٠ بالرد"),
+            ("حذف", None, 50),
+        )
+        self.assertEqual(
+            extras.parse_points_command("اضف نقاط بالرد 10 نقطة"),
+            ("اضف", None, 10),
+        )
+
+    def test_invalid_amount_or_missing_target(self):
+        self.assertIsNone(extras.parse_points_command("اضف نقاط @user 0"))
+        self.assertIsNone(extras.parse_points_command("اضف نقاط 100"))
+        self.assertIsNone(extras.parse_points_command("اضف نقاط @user"))
+
+
+class BanAndRestrictionFormattingTests(unittest.TestCase):
+    def test_ban_list_contains_text_and_names(self):
+        text = extras.format_ban_list(["كلمة"], ["اسم"])
+        self.assertIn("كلمة", text)
+        self.assertIn("اسم", text)
+        self.assertIn("النصوص الممنوعة", text)
+        self.assertIn("الأسماء الممنوعة", text)
+
+    def test_restriction_report_is_read_only(self):
+        text = extras.format_restriction_report([
+            {"id": 10, "name": "عضو", "kind": "ban"},
+            {"id": 20, "name": "آخر", "kind": "mute"},
+        ])
+        self.assertIn("محظور", text)
+        self.assertIn("مكتوم", text)
+        self.assertIn("لا ينفذ أي إجراء", text)
+        self.assertIn("لا توجد قيود", extras.format_restriction_report([]))
+
+
+class CommandOrderTests(unittest.TestCase):
+    def test_move_and_sort_preserve_entries(self):
+        bucket = {"ب": {"value": "2"}, "ا": {"value": "1"}, "ج": {"value": "3"}}
+        self.assertTrue(extras.move_command(bucket, "ج", 1))
+        self.assertEqual(list(bucket), ["ج", "ب", "ا"])
+        self.assertFalse(extras.move_command(bucket, "ج", 9))
+        self.assertTrue(extras.sort_commands(bucket))
+        self.assertEqual(list(bucket), ["ا", "ب", "ج"])
+        self.assertEqual(bucket["ا"]["value"], "1")
+
+
 if __name__ == "__main__":
     unittest.main()

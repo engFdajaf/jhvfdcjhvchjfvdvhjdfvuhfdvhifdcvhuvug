@@ -7101,7 +7101,7 @@ try:
             "stickers": {"الملصقات", "الاستيكرات", "الستيكرات", "الاستيكر"},
             "rich_message": {"الريتش ماسيج", "ريتش ماسيج", "الريتش", "ريتش", "الرسائل المدموجه", "الرسائل المدمجة", "المدموجه", "المدمجة", "الريتش ماسيج", "الرسايل المدموجه"},
             "other_bots": {"البوتات", "رسائل البوتات", "البوتات الاخري", "البوتات الأخرى", "بوتات", "رسائل البوتات الاخري", "البوتات التانيه", "بوتات تانيه"},
-            "custom_emoji": {"الايموجي المميز", "الايموجي المميزه", "الإيموجي المميز", "الإيموجي المميزة", "الايموجي", "الايموجيز", "الإيموجيز", "الايموجي", "الاموجي المميز", "الإيموجيز المميزة"},
+            "custom_emoji": {"الايموجي المميز", "الايموجي المميزه", "الإيموجي المميز", "الإيموجي المميزة", "الايموجي", "الايموجيز", "الإيموجيز", "الايموجي", "الاموجي المميز", "الإيموجيز المميزة", "الملصق المميز", "الملصقات المميزة"},
             "photos": {"الصور", "الصوره", "الصور العاديه"},
             "videos": {"الفيديو", "الفيديوهات", "الفيديوهات", "المقاطع", "الفيديوهات"},
             "porn": {"الاباحي", "الاباحيه", "الاباحيه", "الاباحيه", "العري", "المحتوي الاباحي", "المحتوى الاباحي", "الجنس"},
@@ -7116,7 +7116,7 @@ try:
             "progressive_sanctions": {"العقوبات التدريجيه", "العقوبات التدريجية", "التصعيد العقابي"},
             "join_raid": {"الانضمام الجماعي", "حماية الانضمام", "حماية الانضمام الجماعي", "دخول جماعي", "هجوم الانضمام"},
             "chat_locked": {"الشات", "المحادثه", "المحادثة", "المجموعه", "الجروب", "الدردشه"},
-            "flash": {"التفليش", "التصفيه", "التصفية", "الطرد الجماعي"},
+            "flash": {"التفليش", "الفشار", "التصفيه", "التصفية", "الطرد الجماعي"},
             "departed_ban": {"المغادرين", "حظر المغادرين", "المغادرين نهائيا", "المغادرين نهائيًا", "اللي يخرجوا", "الخارجين"},
             "join_captcha": {"الكابتشا", "كابتشا", "التحقق", "التحقق عند الدخول", "التحقق عند الدخول"},
             "new_accounts": {"الحسابات الجديده", "الحسابات الجديدة", "الحساب الجديد", "حساب جديد", "الحسابات المشبوهه"},
@@ -7745,7 +7745,10 @@ try:
             joined = user_join_dates.get(str(uid))
             await msg.reply_text(advanced.build_profile_text(user, rank, stats=stats, joined=joined))
 
-        if is_group and command in {"اوامر متقدمة", "القائمة المتقدمة", "اوامر الرتب", "الرتب"}:
+        if is_group and command in {
+            "اوامر متقدمة", "القائمة المتقدمة", "القايمة المتقدمة", "القايمه المتقدمة",
+            "اوامر الرتب", "الرتب",
+        }:
             await msg.reply_text(advanced.advanced_help_text())
             return True
 
@@ -7969,7 +7972,10 @@ try:
                         return True
                 return False
 
-            if command in {"تفعيل all", "تعطيل all", "تفعيل التاك", "تعطيل التاك"}:
+            if command in {
+                "تفعيل all", "تعطيل all", "تفعيل التاك", "تعطيل التاك",
+                "تفعيل اضف تاك", "تعطيل اضف تاك",
+            }:
                 if not await _require_admin():
                     return True
                 _advanced_chat_settings(chat.id)["mass_mentions_enabled"] = command.startswith("تفعيل")
@@ -8190,7 +8196,7 @@ try:
 
         if is_private:
             private_commands = {
-                "المالك", "اعدادات المالك", "اوامر السورس", "قائمة الاوامر", "اوامر البوت",
+                "المالك", "اعدادات المالك", "اوامر السورس", "قائمة الاوامر", "قايمة الاوامر", "قايمه الاوامر", "اوامر البوت",
             }
             creation_command = re.match(r"(?:شعر|راب|غنيلي)\s+", command)
             media_command = re.match(r"(?:صوره/فلم|صوره|صورة|ارسم|ريمكس|متحركه|ميمز|فيديو)(?:\s+|$)", command)
@@ -8199,7 +8205,10 @@ try:
             if uid != OWNER_ID and uid not in admins_list and not await is_user_subscribed(context, uid):
                 return False
 
-        if command in {"اوامر السورس", "قائمة الاوامر", "اوامر البوت", "قائمه الاوامر"}:
+        if command in {
+            "اوامر السورس", "قائمة الاوامر", "قايمة الاوامر", "قايمه الاوامر",
+            "اوامر البوت", "قائمه الاوامر",
+        }:
             await msg.reply_text(suite_extras.suite_help_text())
             return True
         if command in {"اوامر الصيانة", "اوامر التنظيف"}:
@@ -8222,6 +8231,128 @@ try:
             return True
 
         if is_group:
+            points_command = suite_extras.parse_points_command(raw.lstrip("/"))
+            if points_command:
+                if not await _require_admin():
+                    return True
+                action, target_ref, amount = points_command
+                target = await _resolve_advanced_target(msg, context, target_ref)
+                if target is None or getattr(target, "is_bot", False):
+                    await msg.reply_text("اكتب عضوًا صالحًا أو رد على رسالة العضو.")
+                    return True
+                target_id = int(target.id)
+                current = _mo_balance(target_id)
+                if action == "حذف" and amount > current:
+                    await msg.reply_text(
+                        f"الرصيد غير كافٍ: الحالي {_fmt_mo_num(current)} Mo Coin."
+                    )
+                    return True
+                new_balance = _mo_add(target_id, amount if action == "اضف" else -amount)
+                save_data()
+                await msg.reply_text(
+                    f"تم {'إضافة' if action == 'اضف' else 'حذف'} {amount} Mo Coin للعضو {target.id}.\n"
+                    f"الرصيد الجديد: {new_balance} Mo Coin."
+                )
+                return True
+
+            if command in {"ترتيب الاوامر", "ترتيب الاوامر المضافه"}:
+                if not await _require_admin():
+                    return True
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if not bucket:
+                    await msg.reply_text("لا توجد أوامر مضافة في هذا الجروب.")
+                    return True
+                suite_extras.sort_commands(bucket)
+                group_custom_commands[str(chat.id)] = bucket
+                save_data()
+                lines = ["✦ ترتيب الأوامر المضافة ✦"]
+                lines.extend(
+                    f"{index}. /{name}"
+                    for index, name in enumerate(bucket.keys(), start=1)
+                )
+                await msg.reply_text("\n".join(lines))
+                return True
+            move_command_match = re.fullmatch(
+                r"تحريك\s+امر\s+(.+?)\s+(\d{1,3})", raw.lstrip("/")
+            )
+            if move_command_match:
+                if not await _require_admin():
+                    return True
+                command_name = _normalize_group_command_name(move_command_match.group(1))
+                bucket = group_custom_commands.get(str(chat.id)) or {}
+                if not suite_extras.move_command(
+                    bucket, command_name, int(move_command_match.group(2))
+                ):
+                    await msg.reply_text("الأمر أو رقم الترتيب غير صحيح.")
+                    return True
+                group_custom_commands[str(chat.id)] = bucket
+                save_data()
+                await msg.reply_text(f"تم نقل /{command_name} إلى الترتيب {int(move_command_match.group(2))} ✅")
+                return True
+
+            async def _current_restriction_records(kind):
+                if kind == "ban":
+                    candidates = set(banned_users)
+                elif kind == "mute":
+                    candidates = set(muted_users)
+                else:
+                    candidates = set(banned_users) | set(muted_users)
+                candidate_ids = set()
+                for candidate_id in candidates:
+                    try:
+                        candidate_ids.add(int(candidate_id))
+                    except (TypeError, ValueError):
+                        continue
+                records = []
+                for uid in sorted(candidate_ids):
+                    try:
+                        member = await context.bot.get_chat_member(chat.id, uid)
+                    except Exception:
+                        continue
+                    status = getattr(member, "status", None)
+                    is_banned = status in ("kicked", "banned")
+                    is_muted = status == "restricted" and not bool(
+                        getattr(member, "can_send_messages", True)
+                    )
+                    if kind == "ban" and not is_banned:
+                        continue
+                    if kind == "mute" and not is_muted:
+                        continue
+                    if kind != "ban" and not is_banned and not is_muted:
+                        continue
+                    member_user = getattr(member, "user", None)
+                    name = (
+                        getattr(member_user, "full_name", None)
+                        or getattr(member_user, "first_name", None)
+                        or str(uid)
+                    )
+                    records.append({
+                        "id": uid,
+                        "name": name,
+                        "kind": "ban" if is_banned else "mute",
+                    })
+                records.sort(key=lambda record: record["id"])
+                return records
+
+            if command in {"كشف القيود", "سجل القيود", "المقيدين"}:
+                if not await _require_admin():
+                    return True
+                records = await _current_restriction_records("all")
+                await msg.reply_text(suite_extras.format_restriction_report(records))
+                return True
+            if command in {"قائمة المحظورين", "قايمة المحظورين", "قايمه المحظورين", "سجل المحظورين"}:
+                if not await _require_admin():
+                    return True
+                records = await _current_restriction_records("ban")
+                await msg.reply_text(suite_extras.format_restriction_report(records))
+                return True
+            if command in {"قائمة المكتومين", "قايمة المكتومين", "قايمه المكتومين", "سجل المكتومين"}:
+                if not await _require_admin():
+                    return True
+                records = await _current_restriction_records("mute")
+                await msg.reply_text(suite_extras.format_restriction_report(records))
+                return True
+
             ban_match = re.fullmatch(
                 r"منع(?:\s+(.+?))?\s+(بالرد|بالنبذه|بالنبذة|بالاسم)", command
             )
@@ -8337,16 +8468,23 @@ try:
                     await msg.reply_text("النص غير موجود في قائمة المنع.")
                 return True
 
-            if command in {"النبذات الممنوعه", "النبذات الممنوعة", "قائمة المنع", "قائمه المنع", "قائمة النبذات"}:
+            if command in {
+                "النبذات الممنوعه", "النبذات الممنوعة", "قائمة المنع", "قائمه المنع",
+                "قايمة المنع", "قايمه المنع", "قائمة النبذات", "قايمة النبذات", "قايمه النبذات",
+            }:
                 if not await _require_admin():
                     return True
-                entries = custom_bad_words.get(str(chat.id)) or []
                 await msg.reply_text(
-                    "✦ النبذات الممنوعة ✦\n"
-                    + ("\n".join(f"⌯ {item} ↢ ممنوع" for item in entries) if entries else "لا توجد نبذات ممنوعة.")
+                    suite_extras.format_ban_list(
+                        custom_bad_words.get(str(chat.id)) or [],
+                        custom_banned_names.get(str(chat.id)) or [],
+                    )
                 )
                 return True
-            if command in {"الاسماء الممنوعه", "الاسماء الممنوع\u0629", "قائمة الاسماء", "قائمه الاسماء"}:
+            if command in {
+                "الاسماء الممنوعه", "الاسماء الممنوع\u0629", "قائمة الاسماء", "قائمه الاسماء",
+                "قايمة الاسماء", "قايمه الاسماء",
+            }:
                 if not await _require_admin():
                     return True
                 entries = custom_banned_names.get(str(chat.id)) or []
@@ -8355,12 +8493,16 @@ try:
                     + ("\n".join(f"⌯ {item} ↢ ممنوع" for item in entries) if entries else "لا توجد أسماء ممنوعة.")
                 )
                 return True
-            if command in {"مسح النبذات الممنوعه", "مسح النبذات الممنوع\u0629", "مسح قائمة المنع", "مسح قائمه المنع"}:
+            if command in {
+                "مسح النبذات الممنوعه", "مسح النبذات الممنوع\u0629", "مسح قائمة المنع", "مسح قائمه المنع",
+                "مسح قايمة المنع", "مسح قايمه المنع",
+            }:
                 if not await _require_admin():
                     return True
                 custom_bad_words.pop(str(chat.id), None)
+                custom_banned_names.pop(str(chat.id), None)
                 save_data()
-                await msg.reply_text("تم مسح النبذات الممنوعة.")
+                await msg.reply_text("تم مسح النصوص والأسماء من قائمة المنع.")
                 return True
             if command in {"مسح الاسماء الممنوعه", "مسح الاسماء الممنوع\u0629"}:
                 if not await _require_admin():
@@ -8592,7 +8734,7 @@ try:
                         "استخدم تكرار بالرد لتفعيلها، أو اضف كلمة تكرار <كلمة>."
                     )
                 return True
-            if command_folded in {"كلمات التكرار", "قائمة كلمات التكرار"}:
+            if command_folded in {"كلمات التكرار", "قائمة كلمات التكرار", "قايمه كلمات التكرار"}:
                 if not await _require_admin():
                     return True
                 entries = repeat_words.get(str(chat.id)) or []
@@ -8874,7 +9016,10 @@ try:
                     return rest.strip(), replied_text
             return None, None
 
-        if command in {"اوامر موسعه", "القائمه الموسعه", "قائمه الاوامر الموسعه"}:
+        if command in {
+            "اوامر موسعه", "القائمه الموسعه", "قائمه الاوامر الموسعه",
+            "القايمه الموسعه", "قايمه الاوامر الموسعه",
+        }:
             await msg.reply_text(extended_help_text())
             return True
 
@@ -8892,7 +9037,25 @@ try:
                 print(f"[KICKME] failed chat={chat.id} user={uid}: {type(exc).__name__}", flush=True)
             return True
 
-        toggle_match = re.fullmatch(r"(تفعيل|تعطيل)\s+(الردود|ردود الاعضاء|ردود المطور)", command)
+        if command in {"اعدادات رد", "اعدادات الردود"}:
+            if not await _is_admin():
+                return False
+            chat_state = extended_replies.get(str(chat.id)) or {}
+            labels = (
+                ("العامة", "enabled"),
+                ("الأعضاء", "member_enabled"),
+                ("المدير", "manager_enabled"),
+                ("المطور", "dev_enabled"),
+            )
+            lines = ["✦ اعدادات الردود ✦"]
+            lines.extend(
+                f"⌯ {label} ↢ {'مفعّل' if chat_state.get(field, True) else 'معطّل'}"
+                for label, field in labels
+            )
+            await msg.reply_text("\n".join(lines))
+            return True
+
+        toggle_match = re.fullmatch(r"(تفعيل|تعطيل)\s+(الردود|ردود الاعضاء|ردود المطور|ردود المدير)", command)
         if toggle_match:
             verb, target = toggle_match.groups()
             if target == "ردود المطور" and not is_owner:
@@ -8903,6 +9066,7 @@ try:
                 "الردود": "enabled",
                 "ردود الاعضاء": "member_enabled",
                 "ردود المطور": "dev_enabled",
+                "ردود المدير": "manager_enabled",
             }[target]
             set_enabled(extended_replies, chat.id, field, verb == "تفعيل")
             save_data()
@@ -8911,16 +9075,17 @@ try:
             return True
 
         kind_words = {
-            "رد": "general", "رد متعدد": "multi", "ردي": "member", "رد مطور": "dev",
+            "رد": "general", "رد متعدد": "multi", "ردي": "member",
+            "رد مطور": "dev", "رد مدير": "manager",
         }
-        add_match = re.fullmatch(r"اضف\s+(رد مطور|رد متعدد|ردي|رد)\s+(.+)", command)
+        add_match = re.fullmatch(r"اضف\s+(رد مطور|رد مدير|رد متعدد|ردي|رد)\s+(.+)", command)
         if add_match:
             kind_word, rest = add_match.groups()
             kind = kind_words[kind_word]
             if kind == "dev" and not is_owner:
                 await msg.reply_text("اضافة ردود المطور للمالك فقط.")
                 return True
-            if kind in ("general", "multi") and not await _is_admin():
+            if kind in ("general", "multi", "manager") and not await _is_admin():
                 return False
             keyword_part, reply_text = _extract_payload(rest)
             if not keyword_part or not reply_text:
@@ -8942,12 +9107,17 @@ try:
                 await msg.reply_text(_helper_style_text("✅ تـم حفـظ الـرد بنجـاح."))
             return True
 
-        if command in {"الردود", "الردود المتعدده", "ردود المطور", "ردود الاعضاء"}:
+        if command in {"الردود", "الردود المتعدده", "ردود المطور", "ردود المدير", "ردود الاعضاء"}:
             if command == "ردود المطور":
                 if not is_owner:
                     return False
                 entries = list_kind(extended_replies, chat.id, "dev")
                 title = "ردود المطور"
+            elif command == "ردود المدير":
+                if not await _is_admin():
+                    return False
+                entries = list_kind(extended_replies, chat.id, "manager")
+                title = "ردود المدير"
             elif command == "ردود الاعضاء":
                 entries = list_kind(extended_replies, chat.id, "member", by=uid)
                 title = "ردودك من ردود الاعضاء"
@@ -8967,13 +9137,13 @@ try:
                 await msg.reply_text(format_entries(title, entries))
             return True
 
-        del_match = re.fullmatch(r"مسح\s+(رد مطور|رد متعدد|ردي|رد)\s*(.*)", command)
+        del_match = re.fullmatch(r"(?:مسح|حذف)\s+(رد مطور|رد مدير|رد متعدد|ردي|رد)\s*(.*)", command)
         if del_match:
             kind_word, rest = del_match.groups()
             kind = kind_words[kind_word]
             if kind == "dev" and not is_owner:
                 return False
-            if kind in ("general", "multi") and not await _is_admin():
+            if kind in ("general", "multi", "manager") and not await _is_admin():
                 return False
             if kind == "member" and not rest:
                 count = clear_kind(extended_replies, chat.id, "member", by=uid)
@@ -8993,12 +9163,19 @@ try:
             await msg.reply_text("تم مسح الرد ✅" if deleted else "الرد غير موجود.")
             return True
 
-        if command in {"مسح الردود", "مسح الردود المتعدده", "مسح ردود المطور"}:
-            if command == "مسح ردود المطور":
+        if command in {
+            "مسح الردود", "حذف الردود", "مسح الردود المتعدده", "حذف الردود المتعدده",
+            "مسح ردود المطور", "حذف ردود المطور", "مسح ردود المدير", "حذف ردود المدير",
+        }:
+            if command in {"مسح ردود المطور", "حذف ردود المطور"}:
                 if not is_owner:
                     return False
                 kind = "dev"
-            elif command == "مسح الردود المتعدده":
+            elif command in {"مسح ردود المدير", "حذف ردود المدير"}:
+                if not await _is_admin():
+                    return False
+                kind = "manager"
+            elif command in {"مسح الردود المتعدده", "حذف الردود المتعدده"}:
                 if not await _is_admin():
                     return False
                 kind = "multi"
@@ -12168,23 +12345,30 @@ try:
         btn_label = "فك الكتم" if kind == "muted" else "فك الحظر"
         title = "المكتومين" if kind == "muted" else "المحظورين"
         rows = []
-        for uid_s in list(source.keys())[:20]:
+        candidate_ids = set()
+        for uid_s in source.keys():
             try:
-                uid = int(uid_s)
+                candidate_ids.add(int(uid_s))
             except (TypeError, ValueError):
                 continue
-            name = ""
+        for uid in sorted(candidate_ids):
             try:
                 member = await bot.get_chat_member(int(chat_id), uid)
-                u = getattr(member, "user", None)
-                name = " ".join(
-                    part for part in (
-                        getattr(u, "first_name", "") or "",
-                        getattr(u, "last_name", "") or "",
-                    ) if part
-                )
             except Exception:
-                name = ""
+                continue
+            status = getattr(member, "status", None)
+            if kind == "muted":
+                if status != "restricted" or bool(getattr(member, "can_send_messages", True)):
+                    continue
+            elif status not in ("kicked", "banned"):
+                continue
+            u = getattr(member, "user", None)
+            name = " ".join(
+                part for part in (
+                    getattr(u, "first_name", "") or "",
+                    getattr(u, "last_name", "") or "",
+                ) if part
+            )
             shown = (name or f"مستخدم {uid}").strip()[:20]
             rows.append([
                 InlineKeyboardButton(
@@ -12192,6 +12376,9 @@ try:
                     callback_data=f"{action}{uid}",
                 )
             ])
+            if len(rows) >= 20:
+                break
+        shown_count = len(rows)
         if not rows:
             rows.append([InlineKeyboardButton("لا يوجد أحد", callback_data="custom_welcome_noop")])
         rows.append([
@@ -12200,7 +12387,7 @@ try:
         ])
         text = (
             f"<b>قائمة {title}</b>\n"
-            f"العدد: {len(source)}\n"
+            f"العدد المعروض: {shown_count}\n"
             "اضغط على اسم العضو لفك الإجراء"
         )
         return text, InlineKeyboardMarkup(rows)

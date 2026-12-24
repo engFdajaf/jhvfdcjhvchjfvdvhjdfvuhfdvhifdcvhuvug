@@ -1,4 +1,4 @@
-"""Extended per-chat replies suite: general / member / dev replies with multi-keyword support.
+"""Extended per-chat replies suite: general / member / dev / manager replies with multi-keyword support.
 
 Pure logic only — Telegram wiring lives in bot-26.py. Commands are matched
 against text normalized with the same rules as the bot's protection commands.
@@ -7,10 +7,12 @@ Storage shape (extended_replies):
 {
   str(chat_id): {
     "enabled": bool, "member_enabled": bool, "dev_enabled": bool,
+    "manager_enabled": bool,
     "general": {norm_keyword: entry},
     "multi": {norm_keyword: entry},          # entry holds several keywords
     "member": {str(user_id): {norm_keyword: entry}},
     "dev": {norm_keyword: entry},
+    "manager": {norm_keyword: entry},
   }
 }
 entry = {"keywords": [original...], "text": str, "by": int}
@@ -24,7 +26,7 @@ _ARABIC_FOLD = str.maketrans({
 })
 _DIACRITICS_RE = re.compile(r"[ًٌٍَُِّْـ]")
 
-KINDS = ("general", "multi", "dev")
+KINDS = ("general", "multi", "dev", "manager")
 
 
 def normalize_text(text):
@@ -52,9 +54,18 @@ def _chat(store, chat_id, create=False):
     if chat is None and create:
         chat = {
             "enabled": True, "member_enabled": True, "dev_enabled": True,
-            "general": {}, "multi": {}, "member": {}, "dev": {},
+            "manager_enabled": True,
+            "general": {}, "multi": {}, "member": {}, "dev": {}, "manager": {},
         }
         store[key] = chat
+    if chat is not None:
+        chat.setdefault("enabled", True)
+        chat.setdefault("member_enabled", True)
+        chat.setdefault("dev_enabled", True)
+        chat.setdefault("manager_enabled", True)
+        for kind in KINDS:
+            chat.setdefault(kind, {})
+        chat.setdefault("member", {})
     return chat
 
 
@@ -132,7 +143,7 @@ def list_kind(store, chat_id, kind, by=None):
 
 
 def set_enabled(store, chat_id, field, value):
-    if field not in ("enabled", "member_enabled", "dev_enabled"):
+    if field not in ("enabled", "member_enabled", "dev_enabled", "manager_enabled"):
         raise ValueError(f"unknown toggle field: {field}")
     chat = _chat(store, chat_id, create=True)
     chat[field] = bool(value)
@@ -150,7 +161,7 @@ def _bucket_matches(bucket, norm_text):
 def match_reply(store, chat_id, text):
     """Return (kind, entry) for the first hit, or None.
 
-    Priority: dev > general > multi > member. Disabled toggles skip their kind.
+    Priority: dev > manager > general > multi > member. Disabled toggles skip their kind.
     Matching is whole-word/phrase on normalized text.
     """
     chat = _chat(store, chat_id)
@@ -163,6 +174,10 @@ def match_reply(store, chat_id, text):
         hit = _bucket_matches(chat["dev"], norm_text)
         if hit:
             return "dev", hit
+    if chat.get("manager_enabled", True):
+        hit = _bucket_matches(chat["manager"], norm_text)
+        if hit:
+            return "manager", hit
     if chat.get("enabled", True):
         hit = _bucket_matches(chat["general"], norm_text)
         if hit:
@@ -199,6 +214,9 @@ def extended_help_text():
         "⌯ اضف رد متعدد ↢ اضف رد متعدد ك1، ك2 | نص الرد",
         "⌯ اضف ردي ↢ خاص بالاعضاء — اضف ردي الكلمة | نص الرد",
         "⌯ اضف رد مطور ↢ للمالك فقط",
+        "⌯ اضف رد مدير Keyword | نص الرد ↢ رد يديره المشرفون",
+        "⌯ ردود المدير / مسح ردود المدير ↢ عرض أو مسح ردود المشرفين",
+        "⌯ تفعيل/تعطيل ردود المدير ↢ تشغيل أو إيقاف ردود المدير",
         "⌯ مسح رد ↢ مسح رد بكلمته — مسح رد الكلمة",
         "⌯ مسح رد متعدد ↢ مسح رد متعدد بكلمة من كلماته",
         "⌯ مسح ردي ↢ امسح كل ردودك من ردود الاعضاء",

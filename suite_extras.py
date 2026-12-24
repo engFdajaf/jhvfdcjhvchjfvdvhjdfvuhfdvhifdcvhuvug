@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import re
+import unicodedata
 
 import advanced_systems as advanced
 
@@ -26,18 +27,22 @@ def suite_help_text():
             ("مسح النبذات الممنوعه / مسح الاسماء الممنوعه", "تصفير القائمة"),
             ("تكرار بالرد / اضف كلمة تكرار <كلمة>", "حماية التكرار وقائمته"),
             ("كلمات التكرار / مسح كلمات التكرار", "عرض أو تصفير قائمة التكرار"),
+            ("قائمة المنع / مسح قائمة المنع", "عرض أو تصفير النصوص والأسماء معًا"),
         ]),
         _section("اوامر التاكات", [
             ("اضف تاك <نص> / حذف تاك <نص>", "إدارة التاك المحفوظ"),
             ("التاكات المضافة", "عرض التاكات"),
             ("تاك للمشرفين / تاك + عدد / تاك للكل", "منشن الأعضاء"),
             ("تفعيل all / تعطيل all", "تشغيل أو إيقاف التاك"),
+            ("تفعيل/تعطيل اضف تاك", "تفعيل أو إيقاف إضافة التاك"),
         ]),
         _section("اوامر الردود", [
             ("اضف رد Keyword | نص الرد", "إضافة رد عام"),
             ("اضف رد متعدد ك1، ك2 | النص", "إضافة رد متعدد"),
             ("اضف ردي Keyword | نص الرد", "إضافة رد للعضو"),
             ("الردود / الردود المتعدده / مسح ردي", "عرض أو مسح الردود"),
+            ("اضف رد مدير Keyword | النص / ردود المدير", "إدارة ردود المشرفين"),
+            ("تفعيل/تعطيل ردود المدير / اعدادات رد", "إعدادات الردود"),
             ("تفعيل/تعطيل ردود البوت", "تشغيل الردود السريعة"),
         ]),
         _section("ادارة البوت بالمجموعة", [
@@ -46,6 +51,8 @@ def suite_help_text():
             ("اضف امر <اسم> | <نص> / حذف امر <اسم>", "أوامر ثابتة خاصة بالجروب"),
             ("تفعيل/تعطيل امر <اسم> / الاوامر المضافه", "إدارة الأوامر المضافة"),
             ("مسح الاوامر المضافه", "تصفير أوامر الجروب"),
+            ("ترتيب الاوامر / تحريك امر <اسم> <رقم>", "ترتيب الأوامر المضافة"),
+            ("اضف نقاط <عضو> <عدد> / حذف نقاط <عضو> <عدد>", "إدارة رصيد Mo Coin للمشرفين"),
             ("المالك", "معرف المالك وإعداداته الآمنة"),
         ]),
         _section("ادارة الانذارات", [
@@ -99,6 +106,7 @@ def suite_help_text():
             ("طرد / حظر / كتم بالرد", "إجراءات المشرفين"),
             ("الغاء حظر / الغاء كتم / رفع القيود", "إلغاء الإجراءات"),
             ("المقيدين / المحظورين / المكتومين", "سجلات الإجراءات"),
+            ("كشف القيود", "عرض قيود هذه المجموعة فقط بدون تنفيذ أوامر"),
         ]),
         _section("اوامر خدمية", [
             ("يوت <اسم أو رابط> / فيد <اسم أو رابط>", " YouTube والصوت"),
@@ -184,3 +192,94 @@ def content_kind(value):
         "الملصقات": "sticker",
         "المعرفات": "usernames",
     }.get(normalized)
+
+
+def parse_points_command(raw):
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    text = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    text = re.sub(r"\s+", " ", text)
+    patterns = (
+        (re.compile(r"^(اضف|حذف)\s+نقاط\s+(\d{1,9})(?:\s+(?:نقطة|نقاط))?\s+بالرد$", re.IGNORECASE), False),
+        (re.compile(r"^(اضف|حذف)\s+نقاط\s+بالرد\s+(\d{1,9})(?:\s+(?:نقطة|نقاط))?$", re.IGNORECASE), False),
+        (re.compile(r"^(اضف|حذف)\s+نقاط\s+(.+?)\s+(\d{1,9})(?:\s+(?:نقطة|نقاط))?$", re.IGNORECASE), True),
+    )
+    for pattern, has_target in patterns:
+        match = pattern.fullmatch(text)
+        if not match:
+            continue
+        action = match.group(1)
+        if has_target:
+            target, amount_raw = match.group(2), match.group(3)
+        else:
+            target, amount_raw = None, match.group(2)
+        amount = int(amount_raw)
+        if not 1 <= amount <= 1000000000:
+            return None
+        target = str(target or "").strip()
+        if has_target and not target:
+            return None
+        return action, target or None, amount
+    return None
+
+
+def format_ban_list(bad_words, banned_names):
+    words = [str(item) for item in (bad_words or []) if str(item).strip()]
+    names = [str(item) for item in (banned_names or []) if str(item).strip()]
+    lines = ["✦ قائمة المنع ✦", "", "❨ النصوص الممنوعة ❩"]
+    lines.extend(f"⌯ {item} ↢ ممنوع" for item in words[:100])
+    if not words:
+        lines.append("لا توجد نصوص ممنوعة.")
+    elif len(words) > 100:
+        lines.append(f"… وعدد الباقي {len(words) - 100}")
+    lines.extend(["", "❨ الأسماء الممنوعة ❩"])
+    lines.extend(f"⌯ {item} ↢ ممنوع" for item in names[:100])
+    if not names:
+        lines.append("لا توجد أسماء ممنوعة.")
+    elif len(names) > 100:
+        lines.append(f"… وعدد الباقي {len(names) - 100}")
+    return "\n".join(lines)
+
+
+def format_restriction_report(records):
+    lines = ["✦ كشف القيود ✦"]
+    clean = [record for record in (records or []) if isinstance(record, dict)]
+    if not clean:
+        lines.append("لا توجد قيود مسجلة في هذه المجموعة.")
+        return "\n".join(lines)
+    labels = {"ban": "محظور", "mute": "مكتوم"}
+    for record in clean[:50]:
+        uid = record.get("id", "?")
+        name = str(record.get("name") or f"مستخدم {uid}")[:60]
+        kind = labels.get(record.get("kind"), "مقيد")
+        lines.append(f"⌯ {name} ↢ {kind} — ID: {uid}")
+    if len(clean) > 50:
+        lines.append(f"… وعدد الباقي {len(clean) - 50}")
+    lines.append("العرض مقتصر على هذه المجموعة ولا ينفذ أي إجراء.")
+    return "\n".join(lines)
+
+
+def move_command(bucket, name, position):
+    if not isinstance(bucket, dict) or name not in bucket:
+        return False
+    try:
+        position = int(position)
+    except (TypeError, ValueError):
+        return False
+    items = list(bucket.items())
+    if position < 1 or position > len(items):
+        return False
+    index = next(index for index, item in enumerate(items) if item[0] == name)
+    item = items.pop(index)
+    items.insert(position - 1, item)
+    bucket.clear()
+    bucket.update(items)
+    return True
+
+
+def sort_commands(bucket):
+    if not isinstance(bucket, dict):
+        return False
+    items = sorted(bucket.items(), key=lambda item: advanced.normalize_text(item[0]))
+    bucket.clear()
+    bucket.update(items)
+    return True

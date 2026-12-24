@@ -55,6 +55,29 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(kind, "dev")
         self.assertEqual(entry["text"], "مطور")
 
+    def test_manager_replies_have_priority_and_toggle(self):
+        rs.add_entry(self.store, -100, "general", ["كلمه"], "عام", 1)
+        rs.add_entry(self.store, -100, "manager", ["كلمه"], "مدير", 2)
+        kind, entry = rs.match_reply(self.store, -100, "كلمه")
+        self.assertEqual(kind, "manager")
+        self.assertEqual(entry["text"], "مدير")
+        rs.set_enabled(self.store, -100, "manager_enabled", False)
+        kind, entry = rs.match_reply(self.store, -100, "كلمه")
+        self.assertEqual(kind, "general")
+        self.assertEqual(len(rs.list_kind(self.store, -100, "manager")), 1)
+        self.assertEqual(rs.clear_kind(self.store, -100, "manager"), 1)
+
+    def test_legacy_chat_gets_manager_defaults(self):
+        self.store[str(-100)] = {
+            "enabled": True,
+            "general": {},
+            "multi": {},
+            "member": {},
+            "dev": {},
+        }
+        self.assertEqual(rs.add_entry(self.store, -100, "manager", ["ك"], "رد", 1), "added")
+        self.assertTrue(self.store[str(-100)]["manager_enabled"])
+
     def test_toggles_disable_kinds(self):
         rs.add_entry(self.store, -100, "general", ["كلمه"], "عام", 1)
         rs.add_entry(self.store, -100, "member", ["كلمه"], "عضو", 5)
